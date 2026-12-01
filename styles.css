@@ -5385,3 +5385,6 @@ input.rw-lw-extra { width: 100%; }
 .rw-fb-away .rw-linkbtn { margin-left: auto; font-size: 11px; }
 .rw-fb-awayrow { opacity: .85; }
 .rw-fb-awayrow .rw-row-sub { color: var(--text-faint); }
+/* v0.29.14 科研日志：自定义标签 */
+.rw-log-tagadd { border-style: dashed !important; color: var(--text-faint) !important; }
+.rw-log-taginput { width: 96px; height: 24px; font-size: 12px; padding: 0 8px; border-radius: 99px; }

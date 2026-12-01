@@ -5373,10 +5373,42 @@ class WorkbenchView extends ItemView {
     const row2 = h(form, 'div', { cls: 'rw-log-row2' });
     const sel = this.logSel || (this.logSel = new Set());
     const tagBox = h(row2, 'div', { cls: 'rw-log-tags' });
-    for (const t of st.logTags) {
-      const c = h(tagBox, 'button', { cls: 'rw-catchip rw-log-tag' + (sel.has(t) ? ' is-active' : ''), text: '#' + t });
+    const saveTags = () => this.plugin.saveSettingsSoon();
+    const tagChip = (t, before) => {
+      const c = h(tagBox, 'button', { cls: 'rw-catchip rw-log-tag' + (sel.has(t) ? ' is-active' : ''), text: '#' + t, attr: { title: '点击选中；右键可以删除或调整顺序' } });
+      tagBox.insertBefore(c, before || addChip);
       c.addEventListener('click', () => { if (sel.has(t)) sel.delete(t); else sel.add(t); c.classList.toggle('is-active'); });
-    }
+      c.addEventListener('contextmenu', (e) => {
+        e.preventDefault();
+        const m = new Menu();
+        const i = st.logTags.indexOf(t);
+        if (i > 0) m.addItem((it) => it.setTitle('往前移').setIcon('arrow-left').onClick(() => { st.logTags.splice(i, 1); st.logTags.splice(i - 1, 0, t); saveTags(); tagBox.insertBefore(c, c.previousElementSibling); }));
+        if (i >= 0 && i < st.logTags.length - 1) m.addItem((it) => it.setTitle('往后移').setIcon('arrow-right').onClick(() => { st.logTags.splice(i, 1); st.logTags.splice(i + 1, 0, t); saveTags(); tagBox.insertBefore(c.nextElementSibling, c); }));
+        m.addItem((it) => it.setTitle('删除标签 #' + t + '（已记的内容不受影响）').setIcon('trash-2').onClick(() => { st.logTags = st.logTags.filter((x) => x !== t); sel.delete(t); saveTags(); c.remove(); }));
+        m.showAtMouseEvent(e);
+      });
+      return c;
+    };
+    // 「＋」：现场加一个自己的标签
+    const addChip = h(tagBox, 'button', { cls: 'rw-catchip rw-log-tag rw-log-tagadd', text: '＋ 标签', attr: { title: '添加一个自己的标签' } });
+    addChip.addEventListener('click', () => {
+      addChip.style.display = 'none';
+      const inp = h(tagBox, 'input', { cls: 'rw-log-taginput', attr: { type: 'text', placeholder: '新标签，回车' } });
+      tagBox.insertBefore(inp, addChip);
+      inp.focus();
+      let done = false;
+      const finish = (ok) => {
+        if (done) return; done = true;
+        const v = inp.value.trim().replace(/^#+/, '').replace(/\s+/g, '');
+        inp.remove(); addChip.style.display = '';
+        if (!ok || !v) return;
+        if (!st.logTags.includes(v)) { st.logTags.push(v); saveTags(); tagChip(v); }
+        if (!sel.has(v)) { sel.add(v); const c = [...tagBox.querySelectorAll('.rw-log-tag')].find((x) => x.textContent === '#' + v); if (c) c.classList.add('is-active'); }
+      };
+      inp.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); finish(true); } else if (e.key === 'Escape') { e.preventDefault(); finish(false); } });
+      inp.addEventListener('blur', () => finish(true));
+    });
+    for (const t of st.logTags) tagChip(t);
     h(row2, 'div', { cls: 'rw-spacer' });
     const ps = h(row2, 'select', { cls: 'dropdown rw-select rw-select-sm' });
     const o0 = h(ps, 'option', { text: '不关联项目' }); o0.value = '';
