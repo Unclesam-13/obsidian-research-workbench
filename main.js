@@ -1169,7 +1169,8 @@ class WorkbenchView extends ItemView {
     const refresh = () => this.requestRefresh();
     // 工作台自己的数据文件（稿件计划、对话…）变了不用整页重画，各自的界面会自己更新
     this.registerEvent(this.app.metadataCache.on('changed', (file) => { if (file && file.path && file.path.startsWith(this.plugin.dataDir() + '/')) return; refresh(); }));
-    this.registerEvent(this.app.vault.on('create', refresh));
+    const notData = (f) => !(f && f.path && (f.path === normalizePath(this.plugin.dataDir() + '/写作引用库.md') || f.path === normalizePath(this.plugin.dataDir() + '/写作片段.md')));
+    this.registerEvent(this.app.vault.on('create', (f) => { if (notData(f)) refresh(); }));
     this.registerEvent(this.app.vault.on('delete', refresh));
     this.registerEvent(this.app.vault.on('rename', refresh));
     // 暂时工作：在这个页面里 Ctrl+V 直接贴截图
@@ -2359,7 +2360,7 @@ class WorkbenchView extends ItemView {
       // 当前阶段正需要这类笔记的项目（各类型项目的阶段都会映射到某类笔记）
       const inStage = this.index.projects.filter((p) => p.status !== '已完成' && stageDefOf(p) && (stageDefOf(p).noteType === type || (type === 'experiment' && stageDefOf(p).noteType === 'data')));
       const strip = h(el, 'div', { cls: 'rw-strip' });
-      if (type === 'draft' && view === 'ms') strip.style.display = 'none';
+      if (type === 'draft' && (view === 'ms' || view === 'lib' || view === 'snip')) strip.style.display = 'none';
       const sc = (def.stage && STAGES[stageIndex(def.stage)]) || { color: '#8b5cf6', icon: def.icon };
       strip.style.setProperty('--sc', sc.color);
       const lab = h(strip, 'span', { cls: 'rw-strip-label' });
@@ -2376,6 +2377,7 @@ class WorkbenchView extends ItemView {
 
     // 筛选栏
     const bar = h(el, 'div', { cls: 'rw-filterbar' });
+    if (type === 'draft' && (view === 'lib' || view === 'snip')) bar.classList.add('is-cl');
     const sel = h(bar, 'select', { cls: 'dropdown rw-select' });
     const addOpt = (v, t) => { const o = h(sel, 'option', { text: t }); o.value = v; };
     addOpt('', '全部项目');
@@ -2394,13 +2396,15 @@ class WorkbenchView extends ItemView {
       h(lg, 'span', { cls: 'rw-pdfchip is-zotero', text: 'PDF · Zotero' });
       h(lg, 'span', { text: '在 Zotero 里' });
     }
-    this.segmented(bar, (type === 'meeting' ? [['meet', '按会议']] : type === 'draft' ? [['ms', '稿件驾驶舱']] : []).concat([['board', type === 'idea' ? '卡片' : '看板'], ['list', '列表']]), view, (v) => { st.noteViews[type] = v; this.plugin.saveSettingsSoon(); this.render(); });
+    this.segmented(bar, (type === 'meeting' ? [['meet', '按会议']] : type === 'draft' ? [['ms', '稿件驾驶舱'], ['lib', '论文引用'], ['snip', '写作片段']] : []).concat([['board', type === 'idea' ? '卡片' : '看板'], ['list', '列表']]), view, (v) => { st.noteViews[type] = v; this.plugin.saveSettingsSoon(); this.render(); });
 
     if (type === 'literature') { this.litList(Object.assign({}, f, { cat: '' })); this.litCatChips(el, f); }
     const content = h(el, 'div', { cls: 'rw-notes-content' });
     const drawContent = () => {
       clear(content);
       if (type === 'draft' && view === 'ms') { this.renderManuscripts(content, f); return; }
+      if (type === 'draft' && view === 'lib') { this.renderCiteLib(content); return; }
+      if (type === 'draft' && view === 'snip') { this.renderSnippets(content); return; }
       let list = this.index.notes.filter(ofType);
       if (type === 'literature' && f.cat && f.cat !== 'all') list = list.filter((n) => this.litTags(n).has(f.cat));
       if (type === 'literature' && f.coll) list = list.filter((n) => (f.coll === '__none' ? !this.plugin.collOf(n).length : this.plugin.inColl(n, f.coll)));
@@ -22732,7 +22736,7 @@ module.exports = class ResearchWorkbenchPlugin extends Plugin {
   /* ═════════ 识别文献标题 / 作者 / 年份：PDF 元数据 + 第一页字号最大的那几行，能用 AI 时再让 AI 校对 ═════════ */
   async pdfFirstPage(pdf) {
     const pdfjs = await obsidian.loadPdfJs();
-    const buf = await this.app.vault.readBinary(pdf);
+    const buf = pdf instanceof ArrayBuffer ? pdf : await this.app.vault.readBinary(pdf);
     const doc = await pdfjs.getDocument({ data: new Uint8Array(buf) }).promise;
     let info = {};
     try { const md = await doc.getMetadata(); info = (md && md.info) || {}; } catch (e) { /* ignore */ }
@@ -25380,3 +25384,1016 @@ module.exports = class ResearchWorkbenchPlugin extends Plugin {
     new Notice('已生成 CLAUDE.md 与 AGENTS.md');
   }
 };
+
+/* ═════════════════════ 写作 · 论文引用库 + 写作片段 ═════════════════════
+ * 论文引用：只存文献信息（标题、作者、摘要…），不存 PDF / 截图本身；和库里的文献笔记分开。
+ *   来源：截图（AI 识图）、Zotero「生成条目报告」导出的 HTML、PDF（只读取不保存）、DOI / 手动。
+ *   每篇有「相关信息」（AI 生成的文献卡片）和「我的看法」（自己的笔记）。
+ * 写作片段：在工作台里写的小段文字，可以引入几篇论文、分小标题，复制成 Markdown / LaTeX 或插入写作笔记。
+ * 数据：工作台数据/写作引用库.md、写作片段.md（JSON，随库同步）。 */
+const CL_FILE = '写作引用库.md', SN_FILE = '写作片段.md';
+const CL_STOP = new Set(['with', 'from', 'that', 'this', 'into', 'over', 'under', 'using', 'based', 'towards', 'toward', 'via', 'their', 'what', 'when', 'where', 'which', 'study', 'analysis', 'novel', 'approach', 'method', 'methods', 'review', 'survey', 'learning']);
+function clCjk(s) { return /[\u3400-\u9fff]/.test(String(s || '')); }
+function clNameParts(a) {
+  a = String(a || '').replace(/\s+/g, ' ').trim();
+  if (!a) return { last: '', first: '' };
+  if (a.includes(',')) { const [l, ...r] = a.split(','); return { last: l.trim(), first: r.join(' ').trim() }; }
+  if (clCjk(a)) return { last: a, first: '', cjk: true };
+  const p = a.split(' ');
+  return p.length === 1 ? { last: p[0], first: '' } : { last: p[p.length - 1], first: p.slice(0, -1).join(' ') };
+}
+function clInitials(first, dot) { return String(first || '').split(/[\s-]+/).filter(Boolean).map((w) => w[0].toUpperCase() + (dot ? '.' : '')).join(' '); }
+function clIsConf(e) { return e.type === 'conference' || /conference|proceedings|symposium|workshop|会议|icassp|globecom|\bicc\b|infocom|cvpr|neurips|icml|iclr|aaai|ijcai|\bvtc\b|\bwcnc\b/i.test(e.venue || ''); }
+function clStrip(html) { return String(html || '').replace(/<[^>]+>/g, ' ').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&').replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/\s+/g, ' ').replace(/^\s*(abstract|摘要)[\s:：.]*/i, '').trim(); }
+function clBid(key) { return 'ref-' + String(key || 'x').toLowerCase().replace(/[^a-z0-9-]/g, '-'); }
+function clYear(s) { const m = String(s || '').match(/(1[89]\d\d|20\d\d)/); return m ? m[1] : ''; }
+function clArr(v) { return Array.isArray(v) ? v.map((x) => String(x || '').trim()).filter(Boolean) : String(v || '').split(/\n|;|；/).map((x) => x.trim()).filter(Boolean); }
+/* 统一清洗一条记录 */
+function clClean(e) {
+  const o = {};
+  for (const k of ['title', 'title_zh', 'year', 'venue', 'volume', 'issue', 'pages', 'doi', 'url', 'type']) o[k] = String((e && e[k]) || '').replace(/\s+/g, ' ').trim();
+  o.authors = clArr(e && e.authors);
+  o.keywords = clArr(e && e.keywords);
+  o.year = clYear(o.year) || o.year.slice(0, 4);
+  o.doi = o.doi.replace(/^https?:\/\/(dx\.)?doi\.org\//i, '').replace(/^doi:\s*/i, '').replace(/[.,;]$/, '');
+  o.abstract = String((e && e.abstract) || '').replace(/^\s*(abstract|摘要)[\s:：.—-]*/i, '').replace(/[ \t]+/g, ' ').trim();
+  return o;
+}
+function clAuthorList(e, style) {
+  const au = e.authors || [];
+  const cjk = au.some(clCjk);
+  const one = (a) => {
+    const p = clNameParts(a);
+    if (p.cjk || !p.first) return p.last;
+    if (style === 'gb') return p.last + ' ' + clInitials(p.first);
+    if (style === 'apa') return p.last + ', ' + clInitials(p.first, true);
+    if (style === 'ieee') return clInitials(p.first, true) + ' ' + p.last;
+    if (style === 'bib') return p.last + ', ' + p.first;
+    return a;
+  };
+  if (style === 'gb') { const xs = au.slice(0, 3).map(one); return xs.join(', ') + (au.length > 3 ? (cjk ? ', 等' : ', et al') : ''); }
+  if (style === 'apa') { const xs = au.slice(0, 20).map(one); return xs.length <= 1 ? xs.join('') : xs.slice(0, -1).join(', ') + ', & ' + xs[xs.length - 1]; }
+  if (style === 'ieee') { if (au.length > 6) return one(au[0]) + ' et al.'; const xs = au.map(one); return xs.length <= 2 ? xs.join(' and ') : xs.slice(0, -1).join(', ') + ', and ' + xs[xs.length - 1]; }
+  if (style === 'bib') return au.map(one).join(' and ');
+  return au.join(', ');
+}
+/* 各种引用格式 */
+function clFormat(e, style, n) {
+  const conf = clIsConf(e);
+  const vi = (e.volume ? e.volume : '') + (e.issue ? '(' + e.issue + ')' : '');
+  if (style === 'gb') {
+    let s = clAuthorList(e, 'gb') + '. ' + e.title + (conf ? '[C]' : '[J]') + '. ';
+    s += [e.venue, e.year].filter(Boolean).join(', ');
+    if (vi) s += ', ' + vi;
+    if (e.pages) s += ': ' + e.pages;
+    s += '.';
+    if (e.doi) s += ' DOI: ' + e.doi + '.';
+    return (n ? '[' + n + '] ' : '') + s;
+  }
+  if (style === 'apa') {
+    let s = clAuthorList(e, 'apa') + ' (' + (e.year || 'n.d.') + '). ' + e.title + '. ';
+    if (e.venue) s += e.venue + (e.volume ? ', ' + e.volume + (e.issue ? '(' + e.issue + ')' : '') : '') + (e.pages ? ', ' + e.pages : '') + '.';
+    if (e.doi) s += ' https://doi.org/' + e.doi;
+    return s.trim();
+  }
+  if (style === 'ieee') {
+    let s = clAuthorList(e, 'ieee') + ', "' + e.title + '," ' + (conf ? 'in ' : '') + (e.venue || '');
+    if (e.volume) s += ', vol. ' + e.volume;
+    if (e.issue) s += ', no. ' + e.issue;
+    if (e.pages) s += ', pp. ' + e.pages.replace(/-+/, '–');
+    if (e.year) s += ', ' + e.year;
+    s += '.';
+    if (e.doi) s += ' doi: ' + e.doi + '.';
+    return (n ? '[' + n + '] ' : '') + s;
+  }
+  if (style === 'bib') {
+    const f = [['title', '{' + e.title + '}'], ['author', clAuthorList(e, 'bib')], [conf ? 'booktitle' : 'journal', e.venue], ['year', e.year], ['volume', e.volume], ['number', e.issue], ['pages', e.pages], ['doi', e.doi], ['url', e.doi ? '' : e.url]];
+    return '@' + (conf ? 'inproceedings' : 'article') + '{' + e.key + ',\n' + f.filter((x) => x[1]).map((x) => '  ' + x[0] + ' = {' + x[1] + '}').join(',\n') + '\n}';
+  }
+  if (style === 'cite') return '\\cite{' + e.key + '}';
+  if (style === 'pandoc') return '[@' + e.key + ']';
+  return e.title;
+}
+function clShort(e) {
+  const a = (e.authors || [])[0];
+  const p = clNameParts(a);
+  return (p.last || '佚名') + ((e.authors || []).length > 1 ? (clCjk(a) ? ' 等' : ' et al.') : '') + (e.year ? ' ' + e.year : '');
+}
+/* 写作片段里的 [@key] */
+function snCiteKeys(text) { const out = []; String(text || '').replace(/\[@([^\]\s;]+)\]/g, (m, k) => { if (!out.includes(k)) out.push(k); return m; }); return out; }
+
+const CL_AI_META = '你是文献信息抽取助手。从给定的论文内容（第一页文字，或者论文 / 数据库页面的截图）中抽取元数据。只输出一个 JSON 对象，不要任何其他文字：' +
+  '{"title":"原文标题","title_zh":"中文标题（原文是中文就同 title；英文就翻译成中文）","authors":["作者全名",...],"year":"","venue":"期刊或会议全称","volume":"","issue":"","pages":"","doi":"","url":"","abstract":"摘要原文，完整照抄，不要改写或缩写","keywords":["",...],"type":"journal 或 conference"}。' +
+  '看不到的字段填空字符串或空数组，不要编造。';
+
+Object.assign(module.exports.prototype, {
+  /* ---- 通用：工作台数据里的单个 JSON 文件 ---- */
+  async jdLoad(name, kind) {
+    this._jd = this._jd || {};
+    const path = normalizePath(this.dataDir() + '/' + name);
+    const f = this.app.vault.getAbstractFileByPath(path);
+    const cur = this._jd[name];
+    if (cur && (cur.dirty || !f || cur.mtime === f.stat.mtime)) return cur.obj;
+    const self = this._dataSelf && this._dataSelf.get(path);
+    if (cur && self && Date.now() - self < 5000) { cur.mtime = f.stat.mtime; return cur.obj; }
+    let obj = f ? await this.dataRead(f) : null;
+    if (!obj || !Array.isArray(obj.items)) obj = cur ? cur.obj : { items: [] };
+    obj.jdKind = kind;
+    if (cur) { cur.obj.items = obj.items; cur.mtime = f ? f.stat.mtime : 0; return cur.obj; }
+    this._jd[name] = { obj, mtime: f ? f.stat.mtime : 0 };
+    return obj;
+  },
+  jdSaveSoon(name, note) {
+    const c = this._jd && this._jd[name];
+    if (!c) return;
+    c.dirty = true;
+    clearTimeout(c.t);
+    c.t = setTimeout(async () => {
+      c.obj.updated = Date.now();
+      await this.dataWrite('', name, '', c.obj, note);
+      const f = this.app.vault.getAbstractFileByPath(normalizePath(this.dataDir() + '/' + name));
+      c.mtime = f ? f.stat.mtime : 0;
+      c.dirty = false;
+    }, 400);
+  },
+  async clLib() { return this.jdLoad(CL_FILE, 'citelib'); },
+  async snLib() { return this.jdLoad(SN_FILE, 'snippets'); },
+  clSave() { this.jdSaveSoon(CL_FILE, '写作 · 论文引用：只存文献信息（标题、作者、摘要、我的看法…）'); },
+  snSave() { this.jdSaveSoon(SN_FILE, '写作 · 写作片段：在工作台里写的小段文字和引用的论文'); },
+  clItemsSync() { const c = this._jd && this._jd[CL_FILE]; if (!c) this.clLib(); return c ? c.obj.items : []; },
+  clById(id) { return this.clItemsSync().find((x) => x.id === id) || null; },
+  clByKey(k) { return this.clItemsSync().find((x) => x.key === k) || null; },
+  clMakeKey(e, items) {
+    const p = clNameParts((e.authors || [])[0]);
+    let base = String(p.last || '').normalize('NFD').replace(/[^A-Za-z]/g, '').toLowerCase();
+    if (!base) base = 'ref';
+    const w = (String(e.title || '').toLowerCase().match(/[a-z]{4,}/g) || []).find((x) => !CL_STOP.has(x)) || '';
+    const k0 = base + (e.year || '') + w;
+    let k = k0, i = 0;
+    while (items.some((x) => x.key === k && x.id !== e.id)) { k = k0 + 'abcdefghijklmnopqrstuvwxyz'[i % 26] + (i >= 26 ? i : ''); i++; }
+    return k;
+  },
+  /* 存进引用库；同一篇（DOI 或标题相同）就补全空着的字段 */
+  async clAdd(raw, src) {
+    const lib = await this.clLib();
+    const e = clClean(raw);
+    if (!e.title) throw new Error('没有识别出标题');
+    const nt = (s) => String(s || '').toLowerCase().replace(/[^a-z0-9\u3400-\u9fff]/g, '');
+    const old = lib.items.find((x) => (e.doi && x.doi && x.doi.toLowerCase() === e.doi.toLowerCase()) || (nt(x.title) && nt(x.title) === nt(e.title)));
+    if (old) {
+      let n = 0;
+      for (const k of Object.keys(e)) { const v = e[k]; if ((Array.isArray(v) ? v.length : v) && !(Array.isArray(old[k]) ? old[k].length : old[k])) { old[k] = v; n++; } }
+      old.updated = Date.now();
+      this.clSave();
+      return { e: old, dup: true, filled: n };
+    }
+    Object.assign(e, { id: uid(), src: src || '', added: Date.now(), updated: Date.now(), note: '', info: '', abstract_zh: '' });
+    e.key = this.clMakeKey(e, lib.items);
+    lib.items.unshift(e);
+    this.clSave();
+    return { e, dup: false };
+  },
+  async clDelete(e) {
+    const lib = await this.clLib();
+    lib.items = lib.items.filter((x) => x.id !== e.id);
+    this.clSave();
+  },
+  /* ---- 识别：PDF（只读不存） ---- */
+  async clFromPdf(file) {
+    const buf = await file.arrayBuffer();
+    const pdfjs = await obsidian.loadPdfJs();
+    const doc = await pdfjs.getDocument({ data: new Uint8Array(buf.slice(0)) }).promise;
+    let info = {};
+    try { const md = await doc.getMetadata(); info = (md && md.info) || {}; } catch (e) { /* ignore */ }
+    let text = '';
+    for (let i = 1; i <= Math.min(2, doc.numPages); i++) {
+      const tc = await (await doc.getPage(i)).getTextContent();
+      let s = '';
+      for (const it of tc.items) s += (it.str || '') + (it.hasEOL ? '\n' : ' ');
+      text += (i > 1 ? '\n\n[第 ' + i + ' 页]\n' : '') + s.replace(/[ \t]+\n/g, '\n');
+    }
+    try { doc.destroy(); } catch (e) { /* ignore */ }
+    let fp = null;
+    try { fp = await this.pdfFirstPage(buf.slice(0)); } catch (e) { fp = null; }
+    const out = { title: '', authors: [] };
+    const mt = String(info.Title || '').trim();
+    if (mt.length >= 12 && /\s/.test(mt) && !/^(microsoft|untitled|doi|arxiv|main|paper|manuscript|\d)/i.test(mt) && !/\.(pdf|docx?|tex)$/i.test(mt)) out.title = mt;
+    else if (fp) out.title = this.guessTitle(fp);
+    if (info.Author && !/^(user|admin|author|anonymous|unknown|administrator)$/i.test(String(info.Author).trim())) out.authors = String(info.Author).split(/;|,| and /).map((x) => x.trim()).filter(Boolean);
+    const dm = text.match(/\b(10\.\d{4,9}\/[^\s"<>]+[^\s"<>.,;)])/); if (dm) out.doi = dm[1];
+    out.year = clYear((text.match(/(?:©|copyright|published|received|accepted)[^\n]{0,40}?(19[89]\d|20[0-4]\d)/i) || [])[1] || (text.match(/\b(19[89]\d|20[0-4]\d)\b/) || [])[1]);
+    const am = text.match(/(?:abstract|摘\s*要)\s*[—:：.\-–]*\s*([\s\S]{80,3000}?)(?:\n\s*(?:index terms|keywords?|key words|关键词|1\.?\s+introduction|i\.\s+introduction|引\s*言)|$)/i);
+    if (am) out.abstract = am[1].replace(/-\n(?=[a-z])/g, '').replace(/\s+/g, ' ').trim();
+    const km = text.match(/(?:index terms|keywords?|关键词)\s*[—:：.\-–]*\s*([^\n]{3,300})/i);
+    if (km) out.keywords = km[1].split(/[,;，；、]/).map((x) => x.trim()).filter(Boolean).slice(0, 10);
+    if (this.directAiReady()) {
+      try {
+        const raw = await this.directChat([{ role: 'system', content: CL_AI_META }, { role: 'user', content: '候选标题（可能不准）：' + (out.title || '无') + '\n\n论文前两页文字：\n' + text.slice(0, 9000) }], { quick: true });
+        const j = parseAiJson(raw);
+        if (j && j.title) { for (const k of Object.keys(j)) { const v = j[k]; if (Array.isArray(v) ? v.length : String(v || '').trim()) out[k] = v; } out._via = 'AI'; }
+      } catch (e) { console.warn('[科研工作台] AI 识别 PDF 信息失败，用排版结果', e); out._warn = 'AI 识别失败，用的是排版识别（' + (e.message || e) + '）'; }
+    } else out._warn = '没有配置 AI，只用排版识别了标题、DOI 和摘要，请核对补全';
+    return out;
+  },
+  /* ---- 识别：截图（需要 AI 识图） ---- */
+  async clImgUrl(file) {
+    const url = await new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(String(r.result)); r.onerror = rej; r.readAsDataURL(file); });
+    if (file.size < 2.5 * 1024 * 1024) return url;
+    // 大图缩小后再发
+    return new Promise((res) => {
+      const img = new Image();
+      img.onload = () => { const s = Math.min(1, 2000 / Math.max(img.width, img.height)); const cv = document.createElement('canvas'); cv.width = Math.round(img.width * s); cv.height = Math.round(img.height * s); cv.getContext('2d').drawImage(img, 0, 0, cv.width, cv.height); res(cv.toDataURL('image/jpeg', 0.85)); };
+      img.onerror = () => res(url);
+      img.src = url;
+    });
+  },
+  async clFromImages(files) {
+    if (!this.directAiReady()) throw new Error('识别截图需要 AI：到 设置 → 科研工作台 → AI 填接口和密钥（并在「识图模型」填一个能看图的模型）');
+    const parts = [{ type: 'text', text: '这些截图是同一篇论文（可能是论文首页、数据库页面、摘要等），请抽取它的信息。' }];
+    for (const f of files) parts.push({ type: 'image_url', image_url: { url: await this.clImgUrl(f) } });
+    const vm = String(this.settings.llmVisionModel || '').trim();
+    const raw = await this.directChat([{ role: 'system', content: CL_AI_META }, { role: 'user', content: parts }], { quick: true, model: vm || undefined });
+    const j = parseAiJson(raw);
+    if (!j || !j.title) throw new Error('没能从截图里认出标题。可以换一张更清楚的，或者确认「识图模型」支持图片');
+    j._via = 'AI 识图';
+    return j;
+  },
+  /* ---- 识别：Zotero「从条目生成报告」导出的 HTML（中英文界面都认） ---- */
+  clFromZotero(html) {
+    const doc = new DOMParser().parseFromString(String(html || ''), 'text/html');
+    let lis = [...doc.querySelectorAll('li.item')];
+    if (!lis.length) lis = [...doc.querySelectorAll('ul.report > li')];
+    if (!lis.length) lis = [doc.body];
+    const VENUE = ['publication', 'publication title', '期刊', '出版物', '刊名', 'proceedings title', '论文集标题', '会议论文集', 'conference name', '会议名称', 'book title', '书名', 'university', '大学', '学校', 'repository', '仓库', 'archive', 'website title', '网站标题', 'publisher', '出版社', '出版者'];
+    const out = [];
+    for (const li of lis) {
+      const h2 = li.querySelector('h2');
+      const e = { title: h2 ? h2.textContent.replace(/\s+/g, ' ').trim() : '', authors: [], keywords: [] };
+      const tb = li.querySelector('table');
+      let venueRank = 99;
+      for (const tr of tb ? tb.querySelectorAll('tr') : []) {
+        const th = tr.querySelector('th'), td = tr.querySelector('td');
+        if (!th || !td || tr.closest('table') !== tb) continue;
+        const lab = th.textContent.replace(/[:：]\s*$/, '').replace(/\s+/g, ' ').trim().toLowerCase();
+        const cls = (th.className + ' ' + tr.className).toLowerCase();
+        const val = td.textContent.replace(/\s+/g, ' ').trim();
+        if (!val) continue;
+        if (cls.includes('author') || lab === 'author' || lab === '作者') e.authors.push(val);
+        else if (cls.includes('abstract') || lab === 'abstract' || lab === '摘要') e.abstract = (td.innerText || td.textContent).trim();
+        else if (lab === 'title' || lab === '标题') { if (!e.title) e.title = val; }
+        else if (VENUE.includes(lab)) { const r = VENUE.indexOf(lab); if (r < venueRank) { venueRank = r; e.venue = val; } if (/proceedings|conference|论文集|会议/.test(lab)) e.type = 'conference'; }
+        else if (lab === 'volume' || lab === '卷' || lab === '卷次') e.volume = val;
+        else if (lab === 'issue' || lab === '期' || lab === '期号') e.issue = val;
+        else if (lab === 'pages' || lab === '页' || lab === '页码') e.pages = val;
+        else if (lab === 'date' || lab === '日期' || lab === '出版日期') e.year = clYear(val);
+        else if (lab === 'doi') e.doi = val;
+        else if (lab === 'url' || lab === '网址' || lab === '链接') e.url = val;
+        else if (lab === 'item type' || lab === '条目类型') { if (/conference|会议/i.test(val)) e.type = 'conference'; }
+      }
+      for (const t of li.querySelectorAll('ul.tags li')) { const v = t.textContent.trim(); if (v) e.keywords.push(v); }
+      if (e.title) out.push(e);
+    }
+    return out;
+  },
+  /* ---- DOI → Crossref 补全 ---- */
+  async clCrossref(doi) {
+    doi = String(doi || '').replace(/^https?:\/\/(dx\.)?doi\.org\//i, '').trim();
+    if (!doi) return null;
+    const r = await requestUrl({ url: 'https://api.crossref.org/works/' + encodeURIComponent(doi), throw: false });
+    if (r.status >= 400) return null;
+    const m = r.json && r.json.message;
+    if (!m) return null;
+    const dp = ((m.issued || m['published-print'] || m['published-online'] || {})['date-parts'] || [[]])[0] || [];
+    return {
+      title: (m.title || [])[0] || '', authors: (m.author || []).map((a) => (a.family ? a.family + (a.given ? ', ' + a.given : '') : a.name || '')).filter(Boolean),
+      year: dp[0] ? String(dp[0]) : '', venue: (m['container-title'] || [])[0] || '', volume: m.volume || '', issue: m.issue || '', pages: m.page || '',
+      doi: m.DOI || doi, url: m.URL || '', abstract: clStrip(m.abstract || ''), type: /proceedings/.test(m.type || '') ? 'conference' : '',
+    };
+  },
+  /* 用 Crossref 只补空着的字段 */
+  async clFillByDoi(e) {
+    const c = await this.clCrossref(e.doi);
+    if (!c) return 0;
+    let n = 0;
+    for (const k of Object.keys(c)) { const v = c[k]; if ((Array.isArray(v) ? v.length : v) && !(Array.isArray(e[k]) ? e[k].length : String(e[k] || '').trim())) { e[k] = v; n++; } }
+    return n;
+  },
+  /* ---- AI：相关信息（文献卡片）、我的看法、摘要翻译 ---- */
+  clBrief(e) {
+    return ['标题：' + e.title + (e.title_zh && e.title_zh !== e.title ? '（' + e.title_zh + '）' : ''), e.authors.length ? '作者：' + e.authors.join(', ') : '', e.venue || e.year ? '发表：' + [e.venue, e.year].filter(Boolean).join(', ') : '', e.keywords.length ? '关键词：' + e.keywords.join('; ') : '', e.abstract ? '摘要：' + e.abstract : '（没有摘要）'].filter(Boolean).join('\n');
+  },
+  async clGenInfo(e) {
+    if (!this.directAiReady()) throw new Error('还没配置 AI');
+    const sys = '你是科研写作助手。根据论文的题目、摘要等信息，用中文写一张简明的「文献卡片」，供以后写论文引用时快速回忆。只依据给出的信息，不要编造实验数字或结论。用 Markdown，依次用这些加粗小标题：**一句话概括**、**研究问题**、**方法**、**主要结论**、**可以怎么引用**（2–4 条，写成能直接放进论文的中文句子，句末写 [@' + e.key + '] 表示引用这篇）、**关键词**。总长 400 字以内。';
+    e.info = (await this.directChat([{ role: 'system', content: sys }, { role: 'user', content: this.clBrief(e) }])).trim();
+    e.updated = Date.now();
+    this.clSave();
+    return e.info;
+  },
+  async clDraftView(e) {
+    if (!this.directAiReady()) throw new Error('还没配置 AI');
+    const sys = '你在帮研究生整理「我对这篇文章的看法」，以便以后写论文时更好地引用。根据论文信息、文献卡片和用户已经写下的想法，整理成几条：这篇做了什么（一句话）、亮点、不足或局限、和我的研究有什么关系、以后打算在哪里怎么引用。第一人称，中文，简洁，总长 300 字以内。用户已写的内容要保留原意并放在最前面整理；没有依据的推测后面标「（待确认）」。只输出整理后的正文，用 Markdown 列表。';
+    return (await this.directChat([{ role: 'system', content: sys }, { role: 'user', content: this.clBrief(e) + (e.info ? '\n\n文献卡片：\n' + e.info : '') + '\n\n我已经写的想法：\n' + (e.note || '（还没写）') }])).trim();
+  },
+  async clTranslateAbs(e) {
+    if (!this.directAiReady()) throw new Error('还没配置 AI');
+    e.abstract_zh = (await this.directChat([{ role: 'system', content: '把下面的论文摘要翻译成准确、通顺的中文学术表达。只输出译文。' }, { role: 'user', content: e.abstract }], { quick: true })).trim();
+    this.clSave();
+    return e.abstract_zh;
+  },
+  /* ---- 写作片段导出 ---- */
+  snExport(sn, fmt) {
+    const secs = sn.secs || [];
+    const all = secs.map((s) => (s.h || '') + '\n' + (s.b || '')).join('\n');
+    const keys = snCiteKeys(all);
+    const refsUsed = keys.map((k) => this.clByKey(k)).filter(Boolean);
+    if (fmt === 'tex') {
+      const body = secs.map((s) => (s.h ? '\\subsection{' + s.h + '}\n' : '') + String(s.b || '').replace(/\[@([^\]\s;]+)\]/g, '\\cite{$1}').replace(/\\cite\{([^}]+)\}\s*\\cite\{/g, '\\cite{$1,').replace(/\\cite\{([^}]+)\}\s*\\cite\{/g, '\\cite{$1,')).join('\n\n');
+      return body.trim() + '\n';
+    }
+    if (fmt === 'bib') return (refsUsed.length ? refsUsed : (sn.refs || []).map((id) => this.clById(id)).filter(Boolean)).map((e) => clFormat(e, 'bib')).join('\n\n') + '\n';
+    const num = (k) => keys.indexOf(k) + 1;
+    const body = secs.map((s) => (s.h ? '### ' + s.h + '\n\n' : '') + String(s.b || '').replace(/\[@([^\]\s;]+)\]/g, (m, k) => (keys.includes(k) ? '[' + num(k) + ']' : m))).join('\n\n');
+    const style = this.settings.citeStyle === 'ieee' ? 'ieee' : 'gb';
+    const refs = keys.map((k, i) => { const e = this.clByKey(k); return e ? clFormat(e, style, i + 1) : '[' + (i + 1) + '] ' + k; });
+    return body.trim() + (refs.length && fmt !== 'md-noref' ? '\n\n**参考文献**\n\n' + refs.join('\n') : '') + '\n';
+  },
+  /* 片段插入到写作笔记：引用变成 [[#^ref-xx|[n]]]，再整理编号并更新文末参考文献 */
+  async snInsertInto(sn, file) {
+    // 只往后加，不改动笔记里已有的编号和参考文献：已经列过的论文沿用它的编号，新的接着往后编
+    let text = await this.app.vault.read(file);
+    const refPos = text.search(/\n## 参考文献\n/);
+    let body = refPos >= 0 ? text.slice(0, refPos) : text;
+    let refs = refPos >= 0 ? text.slice(refPos) : '';
+    let max = 0, m;
+    const numRe = /\[(\d+)\]/g;
+    while ((m = numRe.exec(body))) if (Number(m[1]) < 500) max = Math.max(max, Number(m[1]));
+    for (const ln of refs.split('\n')) { const mm = ln.match(/^\s*\[(\d+)\]/); if (mm) max = Math.max(max, Number(mm[1])); }
+    const style = this.settings.citeStyle === 'ieee' ? 'ieee' : 'gb';
+    const numOf = {}, addRefs = [];
+    const num = (e) => {
+      if (numOf[e.key]) return numOf[e.key];
+      const bid = clBid(e.key);
+      const old = refs.split('\n').find((ln) => ln.trim().endsWith('^' + bid));
+      const om = old && old.match(/^\s*\[(\d+)\]/);
+      if (om) return (numOf[e.key] = Number(om[1]));
+      numOf[e.key] = ++max;
+      addRefs.push(clFormat(e, style, max) + ' ^' + bid);
+      return max;
+    };
+    const add = (sn.secs || []).map((s) => (s.h ? '### ' + s.h + '\n\n' : '') + String(s.b || '').replace(/\[@([^\]\s;]+)\]/g, (m0, k) => { const e = this.clByKey(k); return e ? '[[#^' + clBid(k) + '|[' + num(e) + ']]]' : m0; })).join('\n\n').trim();
+    body = body.replace(/\s*$/, '') + '\n\n' + add + '\n';
+    if (addRefs.length) refs = refs ? refs.replace(/\s*$/, '') + '\n' + addRefs.join('\n') + '\n' : '\n## 参考文献\n' + addRefs.join('\n') + '\n';
+    await this.app.vault.modify(file, body + refs);
+    return addRefs.length;
+  },
+
+});
+
+/* 编辑器里「[@」和「整理编号」也认识引用库里的文献 */
+{
+  const P = module.exports.prototype;
+  const oldChanged = P.onDataFileChanged;
+  P.onDataFileChanged = async function (f) {
+    if (f && f.path && this._jd) for (const name of [CL_FILE, SN_FILE]) if (f.path === normalizePath(this.dataDir() + '/' + name) && this._jd[name]) {
+      const self = this._dataSelf && this._dataSelf.get(f.path);
+      if (self && Date.now() - self < 2500) return;
+      if (this._jd[name].dirty) return;
+      this._jd[name].mtime = -1;
+      await this.jdLoad(name, name === CL_FILE ? 'citelib' : 'snippets');
+      this.refreshViews();
+      return;
+    }
+    return oldChanged.call(this, f);
+  };
+  P.citeRenumberText = function (text, file) {
+    const body = text.replace(/\n## 参考文献\n[\s\S]*$/, '');
+    const order = [];
+    const keyOf2 = (p) => { if (p.startsWith('#^')) return p; const f = this.app.metadataCache.getFirstLinkpathDest(p, file ? file.path : ''); return f ? f.path : p; };
+    let m; CITE_RE.lastIndex = 0;
+    while ((m = CITE_RE.exec(body))) { const k = keyOf2(m[1]); if (!order.includes(k)) order.push(k); }
+    if (!order.length) return null;
+    const nb = body.replace(CITE_RE, (m0, p) => '[[' + p + '|[' + (order.indexOf(keyOf2(p)) + 1) + ']]]');
+    const idx = this.buildIndex();
+    const items = this.clItemsSync();
+    const style = this.settings.citeStyle === 'ieee' ? 'ieee' : 'gb';
+    const refs = order.map((pth, i) => {
+      if (pth.startsWith('#^')) { const e = items.find((x) => '#^' + clBid(x.key) === pth); return (e ? clFormat(e, style, i + 1) : '[' + (i + 1) + '] （引用库里找不到这篇）') + ' ' + pth.slice(1); }
+      const n = idx.notes.find((x) => x.file.path === pth);
+      if (!n) return '[' + (i + 1) + '] [[' + pth.replace(/\.md$/, '') + ']]';
+      const mm = this.lwMeta(n);
+      return '[' + (i + 1) + '] [[' + pth.replace(/\.md$/, '') + '|' + n.title.replace(/[|\]]/g, ' ') + ']]' + (mm.authors ? ' — ' + mm.authors : '') + (mm.year ? ' (' + mm.year + ')' : '') + (mm.venue ? ' · ' + mm.venue : '');
+    });
+    return { text: nb.replace(/\s*$/, '') + '\n\n## 参考文献\n' + refs.join('\n') + '\n', n: order.length };
+  };
+  P.citeRenumber = function (editor) {
+    const file = this.app.workspace.getActiveFile();
+    const r = this.citeRenumberText(editor.getValue(), file);
+    if (!r) return new Notice('文中还没有引用。输入「[@」或在右边点「引用」插入');
+    const cur = editor.getCursor();
+    editor.setValue(r.text);
+    try { editor.setCursor(cur); } catch (e) { /* ignore */ }
+    new Notice('已整理 ' + r.n + ' 篇引用的编号，并更新参考文献');
+  };
+  P.citeInsertLib = function (editor, e) {
+    const text = editor.getValue(), lp = '#^' + clBid(e.key);
+    let max = 0, mine = 0, m; CITE_RE.lastIndex = 0;
+    while ((m = CITE_RE.exec(text))) { const k = Number(m[2]); if (k > max) max = k; if (!mine && m[1] === lp) mine = k; }
+    editor.replaceSelection('[[' + lp + '|[' + (mine || max + 1) + ']]]');
+    new Notice('已引用：' + trunc(e.title, 30) + '（点「整理编号 + 更新参考文献」生成文末列表）');
+  };
+  const S = CiteSuggest.prototype;
+  const oldGet = S.getSuggestions, oldRender = S.renderSuggestion, oldSelect = S.selectSuggestion;
+  S.getSuggestions = function (ctx) {
+    const notes = oldGet.call(this, ctx);
+    const q = String(ctx.query || '').toLowerCase().trim();
+    let lib = this.plugin.clItemsSync();
+    if (q) lib = lib.filter((e) => (e.title + ' ' + (e.title_zh || '') + ' ' + e.authors.join(' ') + ' ' + e.year + ' ' + e.key).toLowerCase().includes(q));
+    return notes.concat(lib.slice(0, 20).map((e) => ({ __lib: e })));
+  };
+  S.renderSuggestion = function (n, el) {
+    if (!n || !n.__lib) return oldRender.call(this, n, el);
+    const e = n.__lib;
+    el.createDiv({ text: e.title });
+    const s = el.createDiv({ cls: 'rw-muted', text: ['论文引用', clShort(e), e.venue].filter(Boolean).join(' · ') });
+    s.style.fontSize = '11px';
+  };
+  S.selectSuggestion = function (n, evt) {
+    if (!n || !n.__lib) return oldSelect.call(this, n, evt);
+    const ctx = this.context; if (!ctx) return;
+    let end = ctx.end;
+    if (ctx.editor.getLine(end.line).charAt(end.ch) === ']') end = { line: end.line, ch: end.ch + 1 };
+    ctx.editor.replaceRange('', ctx.start, end);
+    ctx.editor.setCursor(ctx.start);
+    this.plugin.citeInsertLib(ctx.editor, n.__lib);
+  };
+}
+
+/* ───── 添加文献：截图 / Zotero 报告 / PDF / DOI·手动 ───── */
+class CiteAddModal extends Modal {
+  constructor(app, plugin, onDone) { super(app); this.plugin = plugin; this.onDone = onDone; this.mode = plugin.settings.clAddMode || 'img'; this.imgs = []; this.zot = null; this.form = null; this.busy = false; }
+  onOpen() {
+    this.modalEl.classList.add('rw-cladd-modal');
+    this.contentEl.classList.add('rw-modal');
+    this.titleEl.setText('添加文献到「论文引用」');
+    this.onPaste = (e) => {
+      if (this.form || this.mode !== 'img') return;
+      const fs = [...((e.clipboardData && e.clipboardData.files) || [])].filter((f) => /^image\//.test(f.type));
+      if (fs.length) { e.preventDefault(); this.imgs.push(...fs); this.draw(); }
+    };
+    document.addEventListener('paste', this.onPaste);
+    this.draw();
+  }
+  onClose() { document.removeEventListener('paste', this.onPaste); clear(this.contentEl); }
+  status(t, warn) { if (this.st) { this.st.textContent = t || ''; this.st.classList.toggle('is-warn', !!warn); } }
+  pickFiles(accept, multiple, cb) {
+    const inp = document.createElement('input');
+    inp.type = 'file'; inp.accept = accept; inp.multiple = !!multiple;
+    inp.addEventListener('change', () => { const fs = [...(inp.files || [])]; if (fs.length) cb(fs); });
+    inp.click();
+  }
+  dropZone(c, text, accept, multiple, cb) {
+    const dz = h(c, 'div', { cls: 'rw-cladd-drop' });
+    ic(dz, 'upload');
+    h(dz, 'div', { text });
+    h(dz, 'div', { cls: 'rw-muted', text: '点这里选择文件，或把文件拖进来' });
+    dz.addEventListener('click', () => this.pickFiles(accept, multiple, cb));
+    dz.addEventListener('dragover', (e) => { e.preventDefault(); dz.classList.add('is-over'); });
+    dz.addEventListener('dragleave', () => dz.classList.remove('is-over'));
+    dz.addEventListener('drop', (e) => { e.preventDefault(); e.stopPropagation(); dz.classList.remove('is-over'); const fs = [...((e.dataTransfer && e.dataTransfer.files) || [])]; if (fs.length) cb(fs); });
+    return dz;
+  }
+  draw() {
+    const c = this.contentEl; clear(c);
+    const pl = this.plugin;
+    if (this.form) return this.drawForm();
+    const tabs = h(c, 'div', { cls: 'rw-seg rw-cladd-tabs' });
+    for (const [v, t, i] of [['img', '截图', 'image'], ['zot', 'Zotero 报告', 'file-code'], ['pdf', 'PDF', 'file-text'], ['doi', 'DOI / 手动', 'keyboard']]) {
+      const b = h(tabs, 'button', { cls: 'rw-seg-btn' + (this.mode === v ? ' is-active' : '') }); ic(b, i); h(b, 'span', { text: t });
+      b.addEventListener('click', () => { this.mode = v; pl.settings.clAddMode = v; pl.saveSettingsSoon(); this.draw(); });
+    }
+    const body = h(c, 'div', { cls: 'rw-cladd-body' });
+    const ai = pl.directAiReady();
+    if (this.mode === 'img') {
+      h(body, 'div', { cls: 'rw-muted rw-cladd-tip', text: '截论文首页、数据库页面或摘要的图（可以多张，同一篇）。在这个窗口打开时按 Ctrl+V 粘贴，或拖进来 / 选择文件。图片只用来识别，不会保存。' });
+      if (!ai) h(body, 'div', { cls: 'rw-cladd-warn', text: '识别截图需要 AI：到 设置 → 科研工作台 → AI 填接口和密钥，「识图模型」填一个能看图的模型（如 qwen-vl-max、gpt-4o）。' });
+      this.dropZone(body, '粘贴或拖入截图', 'image/*', true, (fs) => { this.imgs.push(...fs.filter((f) => /^image\//.test(f.type))); this.draw(); });
+      if (this.imgs.length) {
+        const th = h(body, 'div', { cls: 'rw-cladd-thumbs' });
+        this.imgs.forEach((f, i) => {
+          const w = h(th, 'div', { cls: 'rw-cladd-thumb' });
+          const im = h(w, 'img'); const u = URL.createObjectURL(f); im.src = u;
+          const x = h(w, 'button', { cls: 'rw-iconbtn', title: '去掉' }); ic(x, 'x');
+          x.addEventListener('click', () => { this.imgs.splice(i, 1); this.draw(); });
+        });
+        const go = h(body, 'button', { cls: 'mod-cta', text: '识别这 ' + this.imgs.length + ' 张图' });
+        go.disabled = !ai;
+        go.addEventListener('click', () => this.run(async () => { this.status('AI 正在看图识别…'); return pl.clFromImages(this.imgs); }, '截图'));
+      }
+    } else if (this.mode === 'zot') {
+      h(body, 'div', { cls: 'rw-muted rw-cladd-tip', text: '在 Zotero 里选中条目 → 右键「从条目生成报告…」→ 在报告窗口保存为 .html，把这个文件拖进来。一个报告里有多篇就一次导入多篇。文件只读取，不会保存。' });
+      this.dropZone(body, '拖入 Zotero 报告（.html）', '.html,.htm,text/html', false, async (fs) => {
+        try { const list = pl.clFromZotero(await fs[0].text()); if (!list.length) return this.status('这个文件里没找到 Zotero 条目（需要「从条目生成报告」导出的 HTML）', true); this.zot = list.map((e) => ({ e, on: true })); this.draw(); }
+        catch (e) { this.status('读取失败：' + (e.message || e), true); }
+      });
+      if (this.zot) {
+        const list = h(body, 'div', { cls: 'rw-cladd-zlist' });
+        let okb = null;
+        for (const z of this.zot) {
+          const r = h(list, 'label', { cls: 'rw-cladd-zrow' });
+          const cb = h(r, 'input', { attr: { type: 'checkbox' } }); cb.checked = z.on; cb.addEventListener('change', () => { z.on = cb.checked; okb.textContent = '导入选中的 ' + this.zot.filter((x) => x.on).length + ' 篇'; });
+          const m = h(r, 'div');
+          h(m, 'div', { cls: 'rw-cladd-ztitle', text: z.e.title });
+          h(m, 'div', { cls: 'rw-muted', text: [clShort(clClean(z.e)), z.e.venue, z.e.abstract ? '有摘要' : '没有摘要'].filter(Boolean).join(' · ') });
+        }
+        const aiRow = h(body, 'label', { cls: 'rw-check' });
+        const ab = h(aiRow, 'input', { attr: { type: 'checkbox' } }); ab.checked = ai && this.zot.length <= 8; ab.disabled = !ai;
+        h(aiRow, 'span', { text: '导入后让 AI 给每篇生成「相关信息」（篇数多时会慢一些）' });
+        okb = h(body, 'button', { cls: 'mod-cta', text: '导入选中的 ' + this.zot.filter((x) => x.on).length + ' 篇' });
+        okb.addEventListener('click', async () => {
+          const sel = this.zot.filter((x) => x.on);
+          if (!sel.length) return;
+          let add = 0, dup = 0; const added = [];
+          for (const z of sel) { try { const r = await pl.clAdd(z.e, 'Zotero 报告'); if (r.dup) dup++; else { add++; added.push(r.e); } } catch (e) { /* 没标题的跳过 */ } }
+          new Notice('已导入 ' + add + ' 篇' + (dup ? '，' + dup + ' 篇已经在引用库里（补全了空着的信息）' : ''));
+          this.close();
+          if (this.onDone) this.onDone(added[0] || null);
+          if (ab.checked) for (const e of added) { try { await pl.clGenInfo(e); pl.refreshViews(); } catch (err) { console.warn(err); break; } }
+        });
+      }
+    } else if (this.mode === 'pdf') {
+      h(body, 'div', { cls: 'rw-muted rw-cladd-tip', text: '选择或拖入论文 PDF。只读取前两页识别题目、作者、摘要等，PDF 不会存进库里。' + (ai ? '' : '（没有配置 AI，只能用排版识别，信息可能不全）') });
+      this.dropZone(body, '拖入论文 PDF', '.pdf,application/pdf', false, (fs) => this.run(async () => { this.status('正在读取「' + fs[0].name + '」…'); return pl.clFromPdf(fs[0]); }, 'PDF'));
+    } else {
+      h(body, 'div', { cls: 'rw-muted rw-cladd-tip', text: '有 DOI 就填 DOI，从 Crossref 查出标题、作者、期刊、摘要（部分期刊没有摘要）。没有 DOI 就手动填。' });
+      const row = h(body, 'div', { cls: 'rw-cladd-doirow' });
+      const di = h(row, 'input', { attr: { type: 'text', placeholder: '10.1109/TSP.2023.xxxxxxx 或 https://doi.org/…' } });
+      const qb = h(row, 'button', { cls: 'mod-cta', text: '查询' });
+      const go = () => { const v = di.value.trim(); if (!v) return; this.run(async () => { this.status('正在查询 Crossref…'); const r = await pl.clCrossref(v); if (!r || !r.title) throw new Error('没查到这个 DOI（检查一下是否写对，或者网络）'); r._via = 'Crossref'; return r; }, 'DOI'); };
+      qb.addEventListener('click', go);
+      di.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); go(); } });
+      setTimeout(() => di.focus(), 30);
+      const mb = h(body, 'button', { cls: 'rw-btn rw-btn-sm', text: '手动填写' });
+      mb.addEventListener('click', () => { this.form = { e: { title: '', authors: [] }, src: '手动' }; this.draw(); });
+    }
+    this.st = h(c, 'div', { cls: 'rw-cladd-status' });
+  }
+  async run(fn, src) {
+    if (this.busy) return;
+    this.busy = true;
+    try {
+      const e = await fn();
+      // 有 DOI 时顺便用 Crossref 补全空着的字段（拿不到就算了）
+      if (e && e.doi && src !== 'DOI') { this.status('用 DOI 补全信息…'); try { await this.plugin.clFillByDoi(e); } catch (err) { /* ignore */ } }
+      this.form = { e, src };
+      this.busy = false;
+      this.draw();
+    } catch (e) { this.busy = false; this.status('识别失败：' + (e.message || e), true); }
+  }
+  drawForm() {
+    const c = this.contentEl, pl = this.plugin, f = this.form, e = f.e;
+    h(c, 'div', { cls: 'rw-muted rw-cladd-tip', text: '核对一下识别结果，可以直接改。' + (e._via ? '（识别方式：' + e._via + '）' : '') });
+    if (e._warn) h(c, 'div', { cls: 'rw-cladd-warn', text: e._warn });
+    const vals = {};
+    const grid = h(c, 'div', { cls: 'rw-cladd-form' });
+    const fld = (k, label, type, val) => {
+      const w = h(grid, 'label', { cls: 'rw-cladd-fld is-' + k });
+      h(w, 'span', { text: label });
+      const el = h(w, type === 'ta' ? 'textarea' : 'input', { attr: type === 'ta' ? { rows: k === 'abstract' ? '6' : '3' } : { type: 'text' } });
+      el.value = val == null ? '' : val;
+      vals[k] = el;
+    };
+    fld('title', '标题', 'in', e.title);
+    fld('title_zh', '中文标题', 'in', e.title_zh);
+    fld('authors', '作者（一行一个）', 'ta', clArr(e.authors).join('\n'));
+    fld('venue', '期刊 / 会议', 'in', e.venue);
+    fld('year', '年份', 'in', clYear(e.year) || e.year);
+    fld('volume', '卷', 'in', e.volume);
+    fld('issue', '期', 'in', e.issue);
+    fld('pages', '页码', 'in', e.pages);
+    fld('doi', 'DOI', 'in', e.doi);
+    fld('url', '链接', 'in', e.url);
+    fld('keywords', '关键词（; 分隔）', 'in', clArr(e.keywords).join('; '));
+    fld('abstract', '摘要', 'ta', e.abstract);
+    const tw = h(grid, 'label', { cls: 'rw-cladd-fld is-type' }); h(tw, 'span', { text: '类型' });
+    const ts = h(tw, 'select', { cls: 'dropdown' }); for (const [v, t] of [['journal', '期刊论文'], ['conference', '会议论文']]) { const o = h(ts, 'option', { text: t }); o.value = v; }
+    ts.value = e.type === 'conference' || clIsConf(e) ? 'conference' : 'journal';
+    const aiRow = h(c, 'label', { cls: 'rw-check' });
+    const ab = h(aiRow, 'input', { attr: { type: 'checkbox' } }); ab.checked = pl.directAiReady() && pl.settings.clAutoInfo !== false; ab.disabled = !pl.directAiReady();
+    h(aiRow, 'span', { text: '保存后让 AI 生成「相关信息」（一句话概括、方法、结论、可以怎么引用）' });
+    const btns = h(c, 'div', { cls: 'rw-modal-btns' });
+    const back = h(btns, 'button', { text: '返回' }); back.addEventListener('click', () => { this.form = null; this.draw(); });
+    const ok = h(btns, 'button', { cls: 'mod-cta', text: '存进论文引用' });
+    ok.addEventListener('click', async () => {
+      const raw = {}; for (const k of Object.keys(vals)) raw[k] = vals[k].value;
+      raw.authors = clArr(raw.authors); raw.keywords = clArr(raw.keywords); raw.type = ts.value;
+      if (!raw.title.trim()) return new Notice('先填标题');
+      pl.settings.clAutoInfo = ab.checked; pl.saveSettingsSoon();
+      try {
+        const r = await pl.clAdd(raw, f.src);
+        new Notice(r.dup ? '这篇已经在引用库里了，补全了 ' + r.filled + ' 项空着的信息' : '已存进论文引用：' + trunc(r.e.title, 30));
+        this.close();
+        if (this.onDone) this.onDone(r.e);
+        if (ab.checked && !r.dup) { try { await pl.clGenInfo(r.e); pl.refreshViews(); } catch (err) { new Notice('生成相关信息失败：' + (err.message || err)); } }
+      } catch (err) { new Notice('保存失败：' + (err.message || err)); }
+    });
+    setTimeout(() => vals.title.focus(), 30);
+  }
+}
+
+/* ───── 从引用库挑几篇（写作片段用） ───── */
+class ClPickModal extends Modal {
+  constructor(app, plugin, selected, onDone) { super(app); this.plugin = plugin; this.sel = new Set(selected || []); this.onDone = onDone; this.q = ''; }
+  async onOpen() { this.modalEl.classList.add('rw-litpick-modal'); this.titleEl.setText('引入论文（来自「论文引用」）'); await this.plugin.clLib(); this.draw(); }
+  draw() {
+    const c = this.contentEl; clear(c);
+    const pl = this.plugin;
+    const bar = h(c, 'div', { cls: 'rw-lw-filter' });
+    const qi = h(bar, 'input', { attr: { type: 'text', placeholder: '搜标题、作者、年份、关键词…' } });
+    qi.value = this.q;
+    const nb = h(bar, 'button', { cls: 'rw-btn rw-btn-sm' }); ic(nb, 'plus'); h(nb, 'span', { text: '添加新文献' });
+    nb.addEventListener('click', () => new CiteAddModal(this.app, pl, (e) => { if (e) this.sel.add(e.id); this.draw(); }).open());
+    const list = h(c, 'div', { cls: 'rw-litpick-list' });
+    const btns = h(c, 'div', { cls: 'rw-modal-btns' });
+    const no = h(btns, 'button', { text: '取消' }); no.addEventListener('click', () => this.close());
+    const ok = h(btns, 'button', { cls: 'mod-cta' });
+    const upd = () => (ok.textContent = '确定（' + this.sel.size + ' 篇）');
+    ok.addEventListener('click', () => { this.close(); this.onDone([...this.sel]); });
+    const drawList = () => {
+      clear(list);
+      const q = this.q.toLowerCase().trim();
+      let items = pl.clItemsSync();
+      if (q) items = items.filter((e) => (e.title + ' ' + (e.title_zh || '') + ' ' + e.authors.join(' ') + ' ' + e.year + ' ' + e.keywords.join(' ')).toLowerCase().includes(q));
+      if (!items.length) h(list, 'div', { cls: 'rw-empty-sm', text: pl.clItemsSync().length ? '没找到' : '引用库还是空的，点「添加新文献」' });
+      for (const e of items) {
+        const r = h(list, 'label', { cls: 'rw-litpick-row' });
+        const cb = h(r, 'input', { attr: { type: 'checkbox' } }); cb.checked = this.sel.has(e.id);
+        cb.addEventListener('change', () => { if (cb.checked) this.sel.add(e.id); else this.sel.delete(e.id); upd(); });
+        const m = h(r, 'div', { cls: 'rw-litpick-mid' });
+        h(m, 'div', { cls: 'rw-litpick-title', text: e.title });
+        h(m, 'div', { cls: 'rw-muted', text: [clShort(e), e.venue, e.note ? '有我的看法' : ''].filter(Boolean).join(' · ') });
+      }
+      upd();
+    };
+    qi.addEventListener('input', () => { this.q = qi.value; drawList(); });
+    drawList();
+    setTimeout(() => qi.focus(), 30);
+  }
+  onClose() { clear(this.contentEl); }
+}
+/* 选一篇写作笔记（片段插进去） */
+class DraftPickModal extends obsidian.FuzzySuggestModal {
+  constructor(app, plugin, onPick) { super(app); this.plugin = plugin; this.onPick = onPick; this.setPlaceholder('插入到哪篇写作笔记（末尾，参考文献之前）'); }
+  getItems() { return this.plugin.buildIndex().notes.filter((n) => n.type === 'draft').sort((a, b) => b.file.stat.mtime - a.file.stat.mtime); }
+  getItemText(n) { return n.title + (n.projectName ? ' · ' + n.projectName : ''); }
+  onChooseItem(n) { this.onPick(n.file); }
+}
+
+Object.assign(WorkbenchView.prototype, {
+  /* ---------- 写作 · 论文引用 ---------- */
+  renderCiteLib(parent) {
+    const pl = this.plugin;
+    const box = h(parent, 'div', { cls: 'rw-cl' });
+    h(box, 'div', { cls: 'rw-empty-sm', text: '加载中…' });
+    Promise.all([pl.clLib(), pl.snLib()]).then(() => this.clDraw(box)).catch((e) => { clear(box); h(box, 'div', { cls: 'rw-empty-sm', text: '论文引用出错：' + (e.message || e) }); });
+  },
+  clDraw(box) {
+    const pl = this.plugin;
+    clear(box);
+    const items = pl.clItemsSync();
+    const top = h(box, 'div', { cls: 'rw-cl-top' });
+    const tl = h(top, 'div', { cls: 'rw-cl-head' });
+    h(tl, 'b', { text: '论文引用 · ' + items.length + ' 篇' });
+    h(tl, 'span', { cls: 'rw-muted', text: '只存文献信息，不存文件；和库里的文献笔记分开。写作时输入「[@」或在写作片段里引用。' });
+    const qi = h(top, 'input', { cls: 'rw-filter-input', attr: { type: 'text', placeholder: '搜标题、作者、年份、关键词、我的看法…' } });
+    qi.value = this._clQ || '';
+    const add = h(top, 'button', { cls: 'rw-btn mod-cta' }); ic(add, 'plus'); h(add, 'span', { text: '添加文献' });
+    add.addEventListener('click', () => new CiteAddModal(this.app, pl, (e) => { if (e) this._clSel = e.id; this.clDraw(box); }).open());
+    const more = h(top, 'button', { cls: 'rw-btn', title: '更多' }); ic(more, 'more-horizontal');
+    more.addEventListener('click', (ev) => {
+      const m = new Menu();
+      m.addItem((i) => i.setTitle('复制全部 BibTeX（' + items.length + ' 篇）').setIcon('copy').onClick(() => { navigator.clipboard.writeText(items.map((e) => clFormat(e, 'bib')).join('\n\n') + '\n'); new Notice('已复制 BibTeX，可以粘贴进 Overleaf 的 .bib 文件'); }));
+      for (const [v, t] of [['gb', 'GB/T 7714'], ['ieee', 'IEEE']]) m.addItem((i) => i.setTitle('参考文献格式：' + t + ((pl.settings.citeStyle === 'ieee' ? 'ieee' : 'gb') === v ? ' ✓' : '')).onClick(() => { pl.settings.citeStyle = v; pl.saveSettingsSoon(); new Notice('写作片段和「整理编号」的参考文献用 ' + t + ' 格式'); }));
+      m.showAtMouseEvent(ev);
+    });
+    const main = h(box, 'div', { cls: 'rw-cl-main' });
+    const list = h(main, 'div', { cls: 'rw-cl-list' });
+    const det = h(main, 'div', { cls: 'rw-cl-detail' });
+    const drawList = () => {
+      clear(list);
+      const q = (this._clQ || '').toLowerCase().trim();
+      let xs = items;
+      if (q) xs = xs.filter((e) => (e.title + ' ' + (e.title_zh || '') + ' ' + e.authors.join(' ') + ' ' + e.year + ' ' + e.venue + ' ' + e.keywords.join(' ') + ' ' + (e.note || '')).toLowerCase().includes(q));
+      if (!items.length) {
+        const em = h(list, 'div', { cls: 'rw-cl-empty' });
+        h(em, 'div', { text: '还没有文献。' });
+        h(em, 'div', { cls: 'rw-muted', text: '点「添加文献」：可以贴截图、拖入 Zotero 导出的条目报告（HTML）、拖入论文 PDF，或者填 DOI。' });
+        return;
+      }
+      if (!xs.length) h(list, 'div', { cls: 'rw-empty-sm', text: '没找到' });
+      for (const e of xs) {
+        const r = h(list, 'div', { cls: 'rw-cl-item' + (e.id === this._clSel ? ' is-active' : '') });
+        h(r, 'div', { cls: 'rw-cl-ititle', text: e.title });
+        const meta = h(r, 'div', { cls: 'rw-cl-imeta' });
+        this.clMeta(meta, e);
+        r.addEventListener('click', () => { this._clSel = e.id; for (const x of list.querySelectorAll('.rw-cl-item')) x.classList.remove('is-active'); r.classList.add('is-active'); this.clDetail(det, box); box.classList.add('is-detail'); });
+      }
+    };
+    qi.addEventListener('input', () => { this._clQ = qi.value; drawList(); });
+    if (!items.some((e) => e.id === this._clSel)) this._clSel = items[0] ? items[0].id : null;
+    drawList();
+    this.clDetail(det, box);
+  },
+  clMeta(meta, e) {
+    clear(meta);
+    h(meta, 'span', { text: [clShort(e), e.venue ? trunc(e.venue, 28) : ''].filter(Boolean).join(' · ') });
+    if (e.note) h(meta, 'span', { cls: 'rw-cl-badge is-note', text: '看法' });
+    if (e.info) h(meta, 'span', { cls: 'rw-cl-badge', text: '卡片' });
+  },
+  clRefreshList(box) {
+    const e = this.plugin.clById(this._clSel);
+    const r = box.querySelector('.rw-cl-item.is-active .rw-cl-imeta');
+    if (e && r) this.clMeta(r, e);
+  },
+  clDetail(det, box) {
+    const pl = this.plugin;
+    clear(det);
+    const e = pl.clById(this._clSel);
+    if (!e) { h(det, 'div', { cls: 'rw-empty-sm', text: pl.clItemsSync().length ? '选左边一篇查看' : '' }); return; }
+    const redraw = () => this.clDetail(det, box);
+    const back = h(det, 'button', { cls: 'rw-linkbtn rw-cl-back', text: '‹ 全部文献' });
+    back.addEventListener('click', () => box.classList.remove('is-detail'));
+    h(det, 'div', { cls: 'rw-cl-title', text: e.title });
+    if (e.title_zh && e.title_zh !== e.title) h(det, 'div', { cls: 'rw-cl-titlezh', text: e.title_zh });
+    if (e.authors.length) h(det, 'div', { cls: 'rw-cl-authors', text: e.authors.join('; ') });
+    const pub = h(det, 'div', { cls: 'rw-cl-pub' });
+    const pubT = [e.venue, e.year, (e.volume ? 'Vol. ' + e.volume : '') + (e.issue ? '(' + e.issue + ')' : ''), e.pages ? 'pp. ' + e.pages : ''].filter(Boolean).join(' · ');
+    if (pubT) h(pub, 'span', { text: pubT });
+    if (e.doi) { const a = h(pub, 'a', { cls: 'rw-cl-doi', text: 'DOI', attr: { href: 'https://doi.org/' + e.doi } }); a.title = e.doi; }
+    else if (e.url) h(pub, 'a', { cls: 'rw-cl-doi', text: '链接', attr: { href: e.url } });
+    const kc = h(pub, 'span', { cls: 'rw-cl-key', text: '@' + e.key, title: '引用键（点击复制 [@' + e.key + ']）' });
+    kc.addEventListener('click', () => { navigator.clipboard.writeText('[@' + e.key + ']'); new Notice('已复制 [@' + e.key + ']'); });
+    const acts = h(det, 'div', { cls: 'rw-cl-acts' });
+    const btn = (icon, text, fn, cls) => { const b = h(acts, 'button', { cls: 'rw-btn rw-btn-sm' + (cls ? ' ' + cls : '') }); ic(b, icon); h(b, 'span', { text }); b.addEventListener('click', fn); return b; };
+    btn('copy', '复制引用', (ev) => {
+      const m = new Menu();
+      for (const [v, t] of [['gb', 'GB/T 7714'], ['ieee', 'IEEE'], ['apa', 'APA'], ['bib', 'BibTeX'], ['cite', 'LaTeX \\cite{' + e.key + '}'], ['pandoc', 'Markdown [@' + e.key + ']']]) m.addItem((i) => i.setTitle(t).onClick(() => { navigator.clipboard.writeText(clFormat(e, v)); new Notice('已复制 ' + t); }));
+      m.showAtMouseEvent(ev);
+    });
+    btn('pencil', '编辑信息', () => new FieldsModal(this.app, {
+      title: '编辑文献信息',
+      fields: [['title', '标题'], ['title_zh', '中文标题'], ['authors', '作者（一行一个）', 'textarea'], ['venue', '期刊 / 会议'], ['year', '年份'], ['volume', '卷'], ['issue', '期'], ['pages', '页码'], ['doi', 'DOI'], ['url', '链接'], ['keywords', '关键词（; 分隔）'], ['key', '引用键（改了以后，已写的 [@旧键] 不会跟着改）'], ['abstract', '摘要', 'textarea']].map(([k, l, t]) => ({ key: k, label: l, type: t, rows: k === 'abstract' ? 6 : 3, value: k === 'authors' ? e.authors.join('\n') : k === 'keywords' ? e.keywords.join('; ') : e[k] || '', required: k === 'title' })),
+      onDone: (v) => {
+        const c2 = clClean(Object.assign({}, v, { authors: clArr(v.authors), keywords: clArr(v.keywords), type: e.type }));
+        Object.assign(e, c2);
+        const nk = String(v.key || '').trim().replace(/[^\w:.-]/g, '');
+        if (nk && nk !== e.key && !pl.clItemsSync().some((x) => x.key === nk)) e.key = nk;
+        e.updated = Date.now(); pl.clSave(); this.clDraw(box);
+      },
+    }).open());
+    if (e.doi) btn('refresh-cw', '用 DOI 补全', async () => { try { const n = await pl.clFillByDoi(e); pl.clSave(); new Notice(n ? '补全了 ' + n + ' 项' : '没有可以补的（或 Crossref 查不到）'); this.clDraw(box); } catch (err) { new Notice('查询失败：' + (err.message || err)); } });
+    btn('trash-2', '删除', async () => {
+      const sn = (await pl.snLib()).items.filter((s) => (s.refs || []).includes(e.id));
+      const ok = await pl.confirmDelete({ title: '从论文引用里删除', lines: [e.title, sn.length ? '有 ' + sn.length + ' 个写作片段引入了它：' + sn.map((s) => s.title || '未命名').join('、') + '（片段里的 [@' + e.key + '] 会找不到）' : '', '只删这里的信息和我的看法，不影响其他文件。'].filter(Boolean), noTrashNote: true });
+      if (!ok) return;
+      await pl.clDelete(e); this._clSel = null; this.clDraw(box);
+    }, 'rw-cl-del');
+
+    const sec = (title, icon) => { const s = h(det, 'div', { cls: 'rw-cl-sec' }); const hd = h(s, 'div', { cls: 'rw-cl-sechead' }); ic(hd, icon); h(hd, 'b', { text: title }); const r = h(hd, 'div', { cls: 'rw-cl-secright' }); return { s, r }; };
+    // 我的看法（放最前，最常用）
+    const nv = sec('我的看法', 'message-square');
+    const saved = h(nv.r, 'span', { cls: 'rw-muted rw-cl-saved' });
+    const ta = h(nv.s, 'textarea', { cls: 'rw-cl-note', attr: { rows: '5', placeholder: '我对这篇文章的看法：亮点、不足、和我研究的关系、以后打算怎么引用……（自动保存）' } });
+    ta.value = e.note || '';
+    const fit = () => { ta.style.height = 'auto'; ta.style.height = Math.max(110, ta.scrollHeight + 2) + 'px'; };
+    setTimeout(fit, 0);
+    let tt = null;
+    ta.addEventListener('input', () => { fit(); e.note = ta.value; e.updated = Date.now(); saved.textContent = ''; clearTimeout(tt); tt = setTimeout(() => { pl.clSave(); saved.textContent = '已保存'; this.clRefreshList(box); }, 500); });
+    const aib = h(nv.r, 'button', { cls: 'rw-linkbtn', text: 'AI 帮我整理' });
+    aib.addEventListener('click', async () => {
+      if (!pl.directAiReady()) return new Notice('还没配置 AI：到 设置 → 科研工作台 → AI');
+      aib.textContent = '整理中…'; aib.disabled = true;
+      try {
+        const d = await pl.clDraftView(e);
+        const old = nv.s.querySelector('.rw-cl-draft'); if (old) old.remove();
+        const pv = h(nv.s, 'div', { cls: 'rw-cl-draft' });
+        h(pv, 'div', { cls: 'rw-muted', text: 'AI 整理的草稿（还没保存，选一个）：' });
+        const body = h(pv, 'div', { cls: 'markdown-rendered' }); renderAiMarkdown(this.app, d, body, this);
+        const bs = h(pv, 'div', { cls: 'rw-cl-draftbtns' });
+        const rep = h(bs, 'button', { cls: 'mod-cta', text: '替换成这个' }); rep.addEventListener('click', () => { e.note = d; pl.clSave(); redraw(); this.clRefreshList(box); });
+        const app2 = h(bs, 'button', { text: '加到后面' }); app2.addEventListener('click', () => { e.note = (e.note ? e.note.replace(/\s*$/, '') + '\n\n' : '') + d; pl.clSave(); redraw(); this.clRefreshList(box); });
+        const no = h(bs, 'button', { text: '不要' }); no.addEventListener('click', () => pv.remove());
+      } catch (err) { new Notice('整理失败：' + (err.message || err)); }
+      aib.textContent = 'AI 帮我整理'; aib.disabled = false;
+    });
+
+    // 相关信息（AI 文献卡片）
+    const inf = sec('相关信息', 'sparkles');
+    const gen = h(inf.r, 'button', { cls: 'rw-linkbtn', text: e.info ? '重新生成' : 'AI 生成' });
+    gen.addEventListener('click', async () => {
+      if (!pl.directAiReady()) return new Notice('还没配置 AI：到 设置 → 科研工作台 → AI');
+      gen.textContent = '生成中…'; gen.disabled = true;
+      try { await pl.clGenInfo(e); redraw(); this.clRefreshList(box); } catch (err) { new Notice('生成失败：' + (err.message || err)); gen.textContent = 'AI 生成'; gen.disabled = false; }
+    });
+    if (e.info) {
+      const eb = h(inf.r, 'button', { cls: 'rw-linkbtn', text: '修改' });
+      eb.addEventListener('click', () => new FieldsModal(this.app, { title: '修改相关信息', fields: [{ key: 'v', label: '内容（Markdown）', type: 'textarea', rows: 14, value: e.info }], onDone: (v) => { e.info = String(v.v || '').trim(); pl.clSave(); redraw(); } }).open());
+      const ib = h(inf.s, 'div', { cls: 'rw-cl-info markdown-rendered' });
+      renderAiMarkdown(this.app, e.info, ib, this);
+    } else h(inf.s, 'div', { cls: 'rw-muted', text: '让 AI 根据题目和摘要写一张文献卡片：一句话概括、研究问题、方法、主要结论、可以怎么引用。' });
+
+    // 摘要
+    const ab = sec('摘要', 'align-left');
+    if (e.abstract) {
+      const showZh = !!(this._clZh && e.abstract_zh);
+      h(ab.s, 'div', { cls: 'rw-cl-abs', text: showZh ? e.abstract_zh : e.abstract });
+      const zb = h(ab.r, 'button', { cls: 'rw-linkbtn', text: e.abstract_zh ? (showZh ? '看原文' : '看中文') : '译成中文' });
+      zb.addEventListener('click', async () => {
+        if (e.abstract_zh) { this._clZh = !showZh; return redraw(); }
+        if (!pl.directAiReady()) return new Notice('还没配置 AI：到 设置 → 科研工作台 → AI');
+        zb.textContent = '翻译中…'; zb.disabled = true;
+        try { await pl.clTranslateAbs(e); this._clZh = true; redraw(); } catch (err) { new Notice('翻译失败：' + (err.message || err)); zb.textContent = '译成中文'; zb.disabled = false; }
+      });
+    } else h(ab.s, 'div', { cls: 'rw-muted', text: '没有摘要。可以「编辑信息」粘贴进来' + (e.doi ? '，或「用 DOI 补全」试试' : '') + '。' });
+
+    // 用在哪些写作片段
+    const used = pl._jd[SN_FILE] ? pl._jd[SN_FILE].obj.items.filter((s) => (s.refs || []).includes(e.id) || (s.secs || []).some((x) => String(x.b || '').includes('[@' + e.key + ']'))) : [];
+    if (used.length) {
+      const us = sec('用在这些写作片段里', 'notebook-pen');
+      const row = h(us.s, 'div', { cls: 'rw-cl-used' });
+      for (const s of used) { const c = h(row, 'button', { cls: 'rw-btn rw-btn-sm', text: s.title || '未命名片段' }); c.addEventListener('click', () => { this._snSel = s.id; this.plugin.settings.noteViews.draft = 'snip'; this.plugin.saveSettingsSoon(); this.render(); }); }
+    }
+    h(det, 'div', { cls: 'rw-muted rw-cl-foot', text: '来源：' + (e.src || '—') + ' · 添加于 ' + (e.added ? fmtDate(new Date(e.added)) : '—') });
+  },
+
+  /* ---------- 写作 · 写作片段 ---------- */
+  renderSnippets(parent) {
+    const pl = this.plugin;
+    const box = h(parent, 'div', { cls: 'rw-sn' });
+    h(box, 'div', { cls: 'rw-empty-sm', text: '加载中…' });
+    Promise.all([pl.clLib(), pl.snLib()]).then(() => this.snDraw(box)).catch((e) => { clear(box); h(box, 'div', { cls: 'rw-empty-sm', text: '写作片段出错：' + (e.message || e) }); });
+  },
+  snDraw(box) {
+    const pl = this.plugin;
+    clear(box);
+    const lib = pl._jd[SN_FILE].obj;
+    const items = lib.items;
+    const side = h(box, 'div', { cls: 'rw-sn-side' });
+    const sh = h(side, 'div', { cls: 'rw-sn-sidehead' });
+    h(sh, 'b', { text: '写作片段 · ' + items.length });
+    const nb = h(sh, 'button', { cls: 'rw-btn rw-btn-sm mod-cta' }); ic(nb, 'plus'); h(nb, 'span', { text: '新建' });
+    nb.addEventListener('click', () => {
+      const s = { id: uid(), title: '', refs: [], secs: [{ id: uid(), h: '', b: '' }], created: Date.now(), updated: Date.now() };
+      items.unshift(s); pl.snSave(); this._snSel = s.id; this._snFocusTitle = true; this.snDraw(box); box.classList.add('is-detail');
+    });
+    h(side, 'div', { cls: 'rw-muted rw-sn-tip', text: '引入几篇论文，分小标题写一段，写好直接复制或插进稿子。存在工作台里，不会新建 Obsidian 笔记。' });
+    const list = h(side, 'div', { cls: 'rw-sn-list' });
+    if (!items.some((s) => s.id === this._snSel)) this._snSel = items[0] ? items[0].id : null;
+    for (const s of items) {
+      const r = h(list, 'div', { cls: 'rw-sn-item' + (s.id === this._snSel ? ' is-active' : '') });
+      h(r, 'div', { cls: 'rw-sn-ititle', text: s.title || '未命名片段' });
+      const words = (s.secs || []).reduce((a, x) => a + String(x.b || '').replace(/\s/g, '').length, 0);
+      h(r, 'div', { cls: 'rw-muted', text: [(s.refs || []).length + ' 篇论文', (s.secs || []).length + ' 段', words + ' 字', relTime(s.updated)].join(' · ') });
+      r.addEventListener('click', () => { this._snSel = s.id; this.snDraw(box); box.classList.add('is-detail'); });
+    }
+    if (!items.length) h(list, 'div', { cls: 'rw-empty-sm', text: '还没有片段，点「新建」。' });
+    const ed = h(box, 'div', { cls: 'rw-sn-editor' });
+    const s = items.find((x) => x.id === this._snSel);
+    if (!s) { h(ed, 'div', { cls: 'rw-empty-sm', text: '新建一个片段开始写' }); return; }
+    if (!Array.isArray(s.secs) || !s.secs.length) s.secs = [{ id: uid(), h: '', b: '' }];
+    if (!Array.isArray(s.refs)) s.refs = [];
+    const subOf = (x) => { const words = (x.secs || []).reduce((a, y) => a + String(y.b || '').replace(/\s/g, '').length, 0); return [(x.refs || []).length + ' 篇论文', (x.secs || []).length + ' 段', words + ' 字', relTime(x.updated)].join(' · '); };
+    const touch = () => { s.updated = Date.now(); pl.snSave(); const sub = list.querySelector('.rw-sn-item.is-active .rw-muted'); if (sub) sub.textContent = subOf(s); };
+    const back = h(ed, 'button', { cls: 'rw-linkbtn rw-cl-back', text: '‹ 全部片段' });
+    back.addEventListener('click', () => box.classList.remove('is-detail'));
+    // 标题 + 操作
+    const head = h(ed, 'div', { cls: 'rw-sn-head' });
+    const ti = h(head, 'input', { cls: 'rw-sn-title', attr: { type: 'text', placeholder: '片段标题（比如：DOA 对抗攻击的相关工作）' } });
+    ti.value = s.title || '';
+    ti.addEventListener('input', () => { s.title = ti.value; touch(); const it = list.querySelector('.rw-sn-item.is-active .rw-sn-ititle'); if (it) it.textContent = s.title || '未命名片段'; });
+    if (this._snFocusTitle) { this._snFocusTitle = false; setTimeout(() => ti.focus(), 30); }
+    const acts = h(head, 'div', { cls: 'rw-sn-acts' });
+    const cpb = h(acts, 'button', { cls: 'rw-btn rw-btn-sm mod-cta' }); ic(cpb, 'copy'); h(cpb, 'span', { text: '复制' });
+    cpb.addEventListener('click', (ev) => {
+      const m = new Menu();
+      m.addItem((i) => i.setTitle('复制为 Markdown（引用编号 + 参考文献）').setIcon('file-text').onClick(() => { navigator.clipboard.writeText(pl.snExport(s, 'md')); new Notice('已复制 Markdown'); }));
+      m.addItem((i) => i.setTitle('复制为 LaTeX（\\subsection + \\cite）').setIcon('code').onClick(() => { navigator.clipboard.writeText(pl.snExport(s, 'tex')); new Notice('已复制 LaTeX'); }));
+      m.addItem((i) => i.setTitle('复制用到的论文的 BibTeX').setIcon('library').onClick(() => { navigator.clipboard.writeText(pl.snExport(s, 'bib')); new Notice('已复制 BibTeX'); }));
+      m.showAtMouseEvent(ev);
+    });
+    const insb = h(acts, 'button', { cls: 'rw-btn rw-btn-sm' }); ic(insb, 'file-input'); h(insb, 'span', { text: '插入到写作笔记' });
+    insb.addEventListener('click', () => new DraftPickModal(this.app, pl, async (file) => {
+      try { const n = await pl.snInsertInto(s, file); new Notice('已插入「' + file.basename + '」' + (n ? '，参考文献末尾加了 ' + n + ' 篇' : '')); }
+      catch (err) { new Notice('插入失败：' + (err.message || err)); }
+    }).open());
+    const delb = h(acts, 'button', { cls: 'rw-iconbtn', title: '删除这个片段' }); ic(delb, 'trash-2');
+    delb.addEventListener('click', async () => {
+      if (!(await pl.confirmDelete({ title: '删除写作片段', lines: [s.title || '未命名片段', '片段里写的内容会一起删掉（论文引用里的论文不受影响）。'], noTrashNote: true }))) return;
+      lib.items = lib.items.filter((x) => x.id !== s.id); pl.snSave(); this._snSel = null; this.snDraw(box);
+    });
+    // 引入的论文
+    const refsBox = h(ed, 'div', { cls: 'rw-sn-refs' });
+    let lastTa = null, lastPos = null;
+    const insertCite = (e) => {
+      const ta = lastTa && lastTa.isConnected ? lastTa : ed.querySelector('.rw-sn-body');
+      if (!ta) return;
+      const pos = lastTa === ta && lastPos != null ? lastPos : ta.value.length;
+      const t = '[@' + e.key + ']';
+      ta.value = ta.value.slice(0, pos) + t + ta.value.slice(pos);
+      lastTa = ta; lastPos = pos + t.length;
+      ta.dispatchEvent(new Event('input'));
+      ta.focus(); ta.selectionStart = ta.selectionEnd = lastPos;
+    };
+    const drawRefs = () => {
+      clear(refsBox);
+      const rh = h(refsBox, 'div', { cls: 'rw-sn-refshead' });
+      h(rh, 'b', { text: '引入的论文' });
+      h(rh, 'span', { cls: 'rw-muted', text: '点一篇 = 在光标处插入引用；也可以在正文里输入「[@」' });
+      const pick = h(rh, 'button', { cls: 'rw-btn rw-btn-sm' }); ic(pick, 'plus'); h(pick, 'span', { text: '引入论文' });
+      pick.addEventListener('click', () => new ClPickModal(this.app, pl, s.refs, (ids) => { s.refs = ids; touch(); drawRefs(); }).open());
+      const cited = snCiteKeys(s.secs.map((x) => x.b || '').join('\n'));
+      const chips = h(refsBox, 'div', { cls: 'rw-sn-chips' });
+      const refs = s.refs.map((id) => pl.clById(id)).filter(Boolean);
+      if (!refs.length) h(chips, 'span', { cls: 'rw-muted', text: '还没有引入论文。点「引入论文」从论文引用里挑几篇。' });
+      for (const e of refs) {
+        const n = cited.indexOf(e.key) + 1;
+        const c = h(chips, 'span', { cls: 'rw-sn-chip' + (n ? ' is-cited' : ''), title: e.title + (e.note ? '\n\n我的看法：' + trunc(e.note, 200) : '') + '\n\n点击在光标处插入 [@' + e.key + ']' });
+        h(c, 'span', { cls: 'rw-sn-chipn', text: n ? '[' + n + ']' : '＋' });
+        h(c, 'span', { text: clShort(e) + ' · ' + trunc(e.title, 26) });
+        c.addEventListener('mousedown', (ev) => ev.preventDefault());
+        c.addEventListener('click', () => insertCite(e));
+        const x = h(c, 'button', { cls: 'rw-sn-chipx', title: '不引入这篇' }); ic(x, 'x');
+        x.addEventListener('click', (ev) => { ev.stopPropagation(); s.refs = s.refs.filter((id) => id !== e.id); touch(); drawRefs(); });
+      }
+      if (refs.length) {
+        const tg = h(refsBox, 'button', { cls: 'rw-linkbtn rw-sn-ctxbtn', text: this._snCtx ? '收起摘要和我的看法 ▴' : '展开这几篇的摘要和我的看法 ▾' });
+        tg.addEventListener('click', () => { this._snCtx = !this._snCtx; drawRefs(); });
+        if (this._snCtx) {
+          const cx = h(refsBox, 'div', { cls: 'rw-sn-ctx' });
+          for (const e of refs) {
+            const card = h(cx, 'div', { cls: 'rw-sn-ctxcard' });
+            const n = cited.indexOf(e.key) + 1;
+            h(card, 'div', { cls: 'rw-sn-ctxt', text: (n ? '[' + n + '] ' : '') + e.title });
+            h(card, 'div', { cls: 'rw-muted', text: [clShort(e), e.venue].filter(Boolean).join(' · ') });
+            if (e.note) { h(card, 'div', { cls: 'rw-sn-ctxl', text: '我的看法' }); const nb2 = h(card, 'div', { cls: 'markdown-rendered' }); renderAiMarkdown(this.app, e.note, nb2, this); }
+            if (e.info) { h(card, 'div', { cls: 'rw-sn-ctxl', text: '相关信息' }); const ib = h(card, 'div', { cls: 'markdown-rendered rw-sn-ctxinfo' }); renderAiMarkdown(this.app, e.info, ib, this); }
+            else if (e.abstract) { h(card, 'div', { cls: 'rw-sn-ctxl', text: '摘要' }); h(card, 'div', { cls: 'rw-sn-ctxabs', text: e.abstract_zh || e.abstract }); }
+          }
+        }
+      }
+    };
+    drawRefs();
+    // 各个小标题段
+    const secsBox = h(ed, 'div', { cls: 'rw-sn-secs' });
+    const drawSecs = () => {
+      clear(secsBox);
+      s.secs.forEach((x, i) => {
+        const w = h(secsBox, 'div', { cls: 'rw-sn-sec' });
+        const sh2 = h(w, 'div', { cls: 'rw-sn-sechead' });
+        const hi = h(sh2, 'input', { cls: 'rw-sn-h', attr: { type: 'text', placeholder: '小标题' + (s.secs.length === 1 ? '（可不填）' : '') } });
+        hi.value = x.h || '';
+        hi.addEventListener('input', () => { x.h = hi.value; touch(); });
+        const tools = h(sh2, 'div', { cls: 'rw-sn-tools' });
+        const tb = (icon, title, fn, dis) => { const b = h(tools, 'button', { cls: 'rw-iconbtn', title }); ic(b, icon); if (dis) b.disabled = true; b.addEventListener('click', fn); };
+        tb('arrow-up', '往上移', () => { s.secs.splice(i, 1); s.secs.splice(i - 1, 0, x); touch(); drawSecs(); }, i === 0);
+        tb('arrow-down', '往下移', () => { s.secs.splice(i, 1); s.secs.splice(i + 1, 0, x); touch(); drawSecs(); }, i === s.secs.length - 1);
+        tb('copy', '复制这一段（Markdown）', () => { navigator.clipboard.writeText(pl.snExport({ secs: [x] }, 'md')); new Notice('已复制这一段'); });
+        tb('trash-2', '删除这一段', async () => {
+          if ((x.b || x.h) && !(await pl.confirmDelete({ title: '删除这一段', lines: [x.h || trunc(x.b, 40)], noTrashNote: true }))) return;
+          s.secs.splice(i, 1); if (!s.secs.length) s.secs.push({ id: uid(), h: '', b: '' }); touch(); drawSecs(); drawRefs();
+        });
+        const ta = h(w, 'textarea', { cls: 'rw-sn-body', attr: { rows: '5', placeholder: '写这一段……点上面的论文在光标处插入引用 [@引用键]，复制时会变成 [1] 或 \\cite{}' } });
+        ta.value = x.b || '';
+        const fit = () => { ta.style.height = 'auto'; ta.style.height = Math.max(110, ta.scrollHeight + 2) + 'px'; };
+        setTimeout(fit, 0);
+        let rt = null;
+        const remember = () => { lastTa = ta; lastPos = ta.selectionStart; };
+        ta.addEventListener('input', (ev) => {
+          x.b = ta.value; fit(); touch(); clearTimeout(rt); rt = setTimeout(drawRefs, 600);
+          if (!ev.isTrusted) return;
+          remember();
+          // 输入「[@」：弹出可以引用的论文
+          const p = ta.selectionStart;
+          if (ta.value.slice(Math.max(0, p - 2), p) !== '[@') return;
+          const refs = s.refs.map((id) => pl.clById(id)).filter(Boolean);
+          const pool = refs.length ? refs : pl.clItemsSync();
+          if (!pool.length) return;
+          const m = new Menu();
+          for (const e of pool.slice(0, 15)) m.addItem((it) => it.setTitle(clShort(e) + ' · ' + trunc(e.title, 40)).onClick(() => {
+            const rest = ta.value.slice(p).replace(/^\]/, '');
+            ta.value = ta.value.slice(0, p - 2) + '[@' + e.key + ']' + rest;
+            if (!s.refs.includes(e.id)) s.refs.push(e.id);
+            x.b = ta.value; touch(); fit(); drawRefs();
+            ta.focus(); ta.selectionStart = ta.selectionEnd = p - 2 + e.key.length + 3; remember();
+          }));
+          const r = ta.getBoundingClientRect();
+          m.showAtPosition({ x: r.left + 24, y: r.top + 28 });
+        });
+        ta.addEventListener('focus', remember); ta.addEventListener('keyup', remember); ta.addEventListener('click', remember); ta.addEventListener('blur', remember);
+      });
+      const addb = h(secsBox, 'button', { cls: 'rw-btn rw-btn-sm rw-sn-addsec' }); ic(addb, 'plus'); h(addb, 'span', { text: '加一个小标题段' });
+      addb.addEventListener('click', () => { s.secs.push({ id: uid(), h: '', b: '' }); touch(); drawSecs(); const hs = secsBox.querySelectorAll('.rw-sn-h'); if (hs.length) hs[hs.length - 1].focus(); });
+    };
+    drawSecs();
+  },
+});
