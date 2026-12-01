@@ -25590,9 +25590,10 @@ Object.assign(module.exports.prototype, {
       try {
         const raw = await this.directChat([{ role: 'system', content: CL_AI_META }, { role: 'user', content: '候选标题（可能不准）：' + (out.title || '无') + '\n\n论文前两页文字：\n' + text.slice(0, 9000) }], { quick: true });
         const j = parseAiJson(raw);
-        if (j && j.title) { for (const k of Object.keys(j)) { const v = j[k]; if (Array.isArray(v) ? v.length : String(v || '').trim()) out[k] = v; } out._via = 'AI'; }
+        if (j && j.title) { const abs0 = out.abstract || ''; for (const k of Object.keys(j)) { const v = j[k]; if (Array.isArray(v) ? v.length : String(v || '').trim()) out[k] = v; } if (abs0 && String(out.abstract || '').length < abs0.length * 0.8) out.abstract = abs0; out._via = 'AI'; }
       } catch (e) { console.warn('[科研工作台] AI 识别 PDF 信息失败，用排版结果', e); out._warn = 'AI 识别失败，用的是排版识别（' + (e.message || e) + '）'; }
     } else out._warn = '没有配置 AI，只用排版识别了标题、DOI 和摘要，请核对补全';
+    out._text = text.slice(0, 9000);
     return out;
   },
   /* ---- 识别：截图（需要 AI 识图） ---- */
@@ -25677,6 +25678,38 @@ Object.assign(module.exports.prototype, {
     let n = 0;
     for (const k of Object.keys(c)) { const v = c[k]; if ((Array.isArray(v) ? v.length : v) && !(Array.isArray(e[k]) ? e[k].length : String(e[k] || '').trim())) { e[k] = v; n++; } }
     return n;
+  },
+  /* ---- AI 识别 / 补全：把已有的字段和原始材料（PDF 文字 / 截图 / Zotero 条目）一起给 AI，纠错并补全 ---- */
+  async clAiRefine(e, o) {
+    o = o || {};
+    if (!this.directAiReady()) throw new Error('还没配置 AI：到 设置 → 科研工作台 → AI 填接口地址和密钥');
+    const cur = clClean(e);
+    const known = JSON.stringify({ title: cur.title, title_zh: e.title_zh || '', authors: cur.authors, year: cur.year, venue: cur.venue, volume: cur.volume, issue: cur.issue, pages: cur.pages, doi: cur.doi, url: cur.url, keywords: cur.keywords, type: cur.type, abstract: cur.abstract.slice(0, 3000) });
+    const sys = CL_AI_META + '\n下面会给你「已识别的字段」（可能有错、有缺）和原始材料。请以原始材料为准纠正错误、补全空缺；原始材料里没有、已识别字段里有的保留；title_zh 一定要填；keywords 为空时根据题目和摘要给 3–6 个；作者写全名，按论文顺序。';
+    let content = '已识别的字段：\n' + known + (o.text ? '\n\n原始材料（论文文字）：\n' + String(o.text).slice(0, 9000) : '\n\n（没有更多原始材料，就根据题目和摘要补全 title_zh、keywords、type，其他字段不要编造）');
+    let msgs, opt = { quick: true };
+    if (o.images && o.images.length) {
+      const parts = [{ type: 'text', text: content + '\n\n截图也是原始材料。' }];
+      for (const f of o.images) parts.push({ type: 'image_url', image_url: { url: await this.clImgUrl(f) } });
+      msgs = [{ role: 'system', content: sys }, { role: 'user', content: parts }];
+      const vm = String(this.settings.llmVisionModel || '').trim(); if (vm) opt.model = vm;
+    } else msgs = [{ role: 'system', content: sys }, { role: 'user', content }];
+    const j = parseAiJson(await this.directChat(msgs, opt));
+    if (!j || typeof j !== 'object') throw new Error('AI 没有返回可用的结果');
+    const out = Object.assign({}, e);
+    for (const k of ['title', 'title_zh', 'authors', 'year', 'venue', 'volume', 'issue', 'pages', 'doi', 'url', 'abstract', 'keywords', 'type']) {
+      const v = j[k];
+      const has = Array.isArray(v) ? v.length : String(v || '').trim();
+      if (!has) continue;
+      // 有原始材料时 AI 的结果优先；没有原始材料时只补空着的，不改已有的
+      const empty = Array.isArray(out[k]) ? !out[k].length : !String(out[k] || '').trim();
+      if (o.text || (o.images && o.images.length) || empty || k === 'title_zh') out[k] = v;
+    }
+    // 摘要：AI 常会缩写，原来更长的就保留原文
+    if (cur.abstract && String(out.abstract || '').length < cur.abstract.length * 0.8) out.abstract = cur.abstract;
+    out._via = (e._via ? e._via + ' + ' : '') + 'AI';
+    delete out._warn;
+    return out;
   },
   /* ---- AI：相关信息（文献卡片）、我的看法、摘要翻译 ---- */
   clBrief(e) {
@@ -25872,8 +25905,19 @@ class CiteAddModal extends Modal {
       const b = h(tabs, 'button', { cls: 'rw-seg-btn' + (this.mode === v ? ' is-active' : '') }); ic(b, i); h(b, 'span', { text: t });
       b.addEventListener('click', () => { this.mode = v; pl.settings.clAddMode = v; pl.saveSettingsSoon(); this.draw(); });
     }
-    const body = h(c, 'div', { cls: 'rw-cladd-body' });
     const ai = pl.directAiReady();
+    if (!ai) {
+      const w = h(c, 'div', { cls: 'rw-cladd-warn rw-cladd-noai' });
+      h(w, 'span', { text: '识别信息要用 AI，但还没配置 AI 接口。配置好以后，截图、PDF、Zotero 报告、DOI 识别出的信息都会再交给 AI 纠错补全（中文标题、作者、期刊、关键词…）。' });
+      const sb = h(w, 'button', { cls: 'rw-btn rw-btn-sm mod-cta', text: '去设置 AI' });
+      sb.addEventListener('click', () => { this.close(); pl.openSettings(); });
+    } else {
+      const ar = h(c, 'label', { cls: 'rw-check rw-cladd-airow' });
+      const cb = h(ar, 'input', { attr: { type: 'checkbox' } }); cb.checked = pl.settings.clAiRefine !== false;
+      cb.addEventListener('change', () => { pl.settings.clAiRefine = cb.checked; pl.saveSettingsSoon(); });
+      h(ar, 'span', { text: '用 AI 识别并补全信息（' + (pl.settings.llmModel || 'AI') + '）' });
+    }
+    const body = h(c, 'div', { cls: 'rw-cladd-body' });
     if (this.mode === 'img') {
       h(body, 'div', { cls: 'rw-muted rw-cladd-tip', text: '截论文首页、数据库页面或摘要的图（可以多张，同一篇）。在这个窗口打开时按 Ctrl+V 粘贴，或拖进来 / 选择文件。图片只用来识别，不会保存。' });
       if (!ai) h(body, 'div', { cls: 'rw-cladd-warn', text: '识别截图需要 AI：到 设置 → 科研工作台 → AI 填接口和密钥，「识图模型」填一个能看图的模型（如 qwen-vl-max、gpt-4o）。' });
@@ -25914,7 +25958,14 @@ class CiteAddModal extends Modal {
           const sel = this.zot.filter((x) => x.on);
           if (!sel.length) return;
           let add = 0, dup = 0; const added = [];
-          for (const z of sel) { try { const r = await pl.clAdd(z.e, 'Zotero 报告'); if (r.dup) dup++; else { add++; added.push(r.e); } } catch (e) { /* 没标题的跳过 */ } }
+          okb.disabled = true;
+          if (pl.directAiReady() && pl.settings.clAiRefine !== false) {
+            for (let i = 0; i < sel.length; i++) {
+              okb.textContent = 'AI 识别补全 ' + (i + 1) + ' / ' + sel.length + '…';
+              try { sel[i].e = await pl.clAiRefine(sel[i].e); } catch (err) { this.status('AI 补全失败：' + (err.message || err) + '，其余按 Zotero 原样导入', true); break; }
+            }
+          }
+          for (const z of sel) { try { const r = await pl.clAdd(z.e, 'Zotero 报告' + (z.e._via ? ' + AI' : '')); if (r.dup) dup++; else { add++; added.push(r.e); } } catch (e) { /* 没标题的跳过 */ } }
           new Notice('已导入 ' + add + ' 篇' + (dup ? '，' + dup + ' 篇已经在引用库里（补全了空着的信息）' : ''));
           this.close();
           if (this.onDone) this.onDone(added[0] || null);
@@ -25942,10 +25993,16 @@ class CiteAddModal extends Modal {
     if (this.busy) return;
     this.busy = true;
     try {
-      const e = await fn();
+      let e = await fn();
       // 有 DOI 时顺便用 Crossref 补全空着的字段（拿不到就算了）
       if (e && e.doi && src !== 'DOI') { this.status('用 DOI 补全信息…'); try { await this.plugin.clFillByDoi(e); } catch (err) { /* ignore */ } }
-      this.form = { e, src };
+      // 再交给 AI 纠错补全（截图本来就是 AI 识别的，不用再来一遍）
+      const pl = this.plugin;
+      if (src !== '截图' && !(src === 'PDF' && e._via === 'AI') && pl.directAiReady() && pl.settings.clAiRefine !== false) {
+        this.status('AI 正在识别、补全信息…');
+        try { e = await pl.clAiRefine(e, { text: e._text }); } catch (err) { e._warn = 'AI 补全失败：' + (err.message || err) + '（下面是没经过 AI 的结果）'; }
+      }
+      this.form = { e, src, text: e._text || '', images: src === '截图' ? this.imgs.slice() : null };
       this.busy = false;
       this.draw();
     } catch (e) { this.busy = false; this.status('识别失败：' + (e.message || e), true); }
@@ -25983,6 +26040,17 @@ class CiteAddModal extends Modal {
     h(aiRow, 'span', { text: '保存后让 AI 生成「相关信息」（一句话概括、方法、结论、可以怎么引用）' });
     const btns = h(c, 'div', { cls: 'rw-modal-btns' });
     const back = h(btns, 'button', { text: '返回' }); back.addEventListener('click', () => { this.form = null; this.draw(); });
+    const aib = h(btns, 'button', { text: pl.directAiReady() ? (e._via && /AI/.test(e._via) ? 'AI 重新识别' : 'AI 识别补全') : 'AI 识别补全（未配置）' });
+    aib.addEventListener('click', async () => {
+      if (!pl.directAiReady()) { new Notice('还没配置 AI：到 设置 → 科研工作台 → AI'); return; }
+      const cur = {}; for (const k of Object.keys(vals)) cur[k] = vals[k].value;
+      cur.authors = clArr(cur.authors); cur.keywords = clArr(cur.keywords); cur.type = ts.value;
+      aib.textContent = 'AI 识别中…'; aib.disabled = true;
+      try {
+        const r = await pl.clAiRefine(Object.assign({}, cur, { _via: e._via }), { text: f.text, images: f.images });
+        this.form.e = r; clear(this.contentEl); this.drawForm();
+      } catch (err) { new Notice('AI 识别失败：' + (err.message || err)); aib.textContent = 'AI 识别补全'; aib.disabled = false; }
+    });
     const ok = h(btns, 'button', { cls: 'mod-cta', text: '存进论文引用' });
     ok.addEventListener('click', async () => {
       const raw = {}; for (const k of Object.keys(vals)) raw[k] = vals[k].value;

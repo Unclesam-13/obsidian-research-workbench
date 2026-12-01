@@ -5507,3 +5507,6 @@ input.rw-lw-extra { width: 100%; }
   .rw-cl-list, .rw-sn-list { max-height: none; position: static; }
   .rw-cladd-form { grid-template-columns: 1fr 1fr; }
 }
+.rw-cladd-noai { display: flex; gap: 10px; align-items: center; justify-content: space-between; }
+.rw-cladd-noai .rw-btn { flex: none; }
+.rw-cladd-modal .rw-cladd-airow { margin: 0 0 10px; }
