@@ -5379,3 +5379,9 @@ input.rw-lw-extra { width: 100%; }
 .rw-plan-todosw .rw-seg { margin: -6px 0; }
 .rw-today-add { margin-bottom: 10px; }
 .rw-today-late { margin-top: 10px; }
+/* v0.29.12 自由空间：拖入库里的文件 + 放在别处的项目笔记 */
+.rw-fb.is-over { outline: 2px dashed var(--interactive-accent); outline-offset: -4px; }
+.rw-fb-away { display: flex; align-items: center; gap: 8px; }
+.rw-fb-away .rw-linkbtn { margin-left: auto; font-size: 11px; }
+.rw-fb-awayrow { opacity: .85; }
+.rw-fb-awayrow .rw-row-sub { color: var(--text-faint); }

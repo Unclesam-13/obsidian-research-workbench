@@ -2995,6 +2995,17 @@ class WorkbenchView extends ItemView {
     box.addEventListener('dragover', (e) => { if (hasFiles(e)) box.classList.add('is-file-target'); });
     box.addEventListener('dragleave', (e) => { if (!box.contains(e.relatedTarget)) box.classList.remove('is-file-target'); });
     box.addEventListener('drop', (e) => { box.classList.remove('is-file-target'); if (hasFiles(e) && !e.rwContext) e.rwContext = { project: p.name, folder: cur }; });
+    // 库里的文件 / 笔记（工作台卡片、Obsidian 左边文件列表）拖进空白处 = 搬进当前文件夹
+    box.addEventListener('dragover', (e) => { if (!hasFiles(e) && this.vaultDragPaths(e).length) { e.preventDefault(); box.classList.add('is-over'); } });
+    box.addEventListener('dragleave', (e) => { if (!box.contains(e.relatedTarget)) box.classList.remove('is-over'); });
+    box.addEventListener('drop', async (e) => {
+      box.classList.remove('is-over');
+      if (hasFiles(e) || e.rwMoved) return;
+      const paths = this.vaultDragPaths(e);
+      if (!paths.length) return;
+      e.preventDefault(); e.stopPropagation(); this.dragging = false;
+      await this.moveIntoFolder(paths, cur);
+    });
 
     const { folders, files } = pl.listDir(cur);
     const list = h(box, 'div', { cls: 'rw-fb-list' });
@@ -3030,7 +3041,26 @@ class WorkbenchView extends ItemView {
       const more = h(list, 'button', { cls: 'rw-linkbtn rw-fgroup-more', text: '还有 ' + (shown.length - LIM) + ' 个，全部显示 →' });
       more.addEventListener('click', () => { st['__all_' + cur] = true; this.render(); });
     }
-    if (!folders.length && !shown.length) {
+    // 属于这个项目、但文件放在别的文件夹里（比如改了所属项目、没搬文件）：列出来，可以一键搬进来
+    const away = rel || String(p.name).startsWith('__') ? [] : this.index.notes.filter((n) => n.projectName === p.name && n.file && !n.file.path.startsWith(base + '/') && n.type !== 'project');
+    if (away.length) {
+      const lb = h(list, 'div', { cls: 'rw-fb-label rw-fb-away' });
+      h(lb, 'span', { text: '属于这个项目、但放在别的文件夹里（' + away.length + '）' });
+      const all = h(lb, 'button', { cls: 'rw-linkbtn', text: '全部搬进来', title: '把这些笔记移进「' + p.title + '」项目文件夹（根目录 / 自由空间）' });
+      all.addEventListener('click', async () => { await this.moveIntoFolder(away.map((n) => n.file.path), base); });
+      for (const n of away) {
+        const r = h(list, 'div', { cls: 'rw-row rw-frow rw-fb-awayrow' });
+        const iw = h(r, 'span', { cls: 'rw-ficon cat-note' }); ic(iw, 'file-text');
+        const mid = h(r, 'div', { cls: 'rw-row-mid' });
+        h(mid, 'div', { cls: 'rw-row-title', text: n.file.basename, title: n.file.path });
+        h(mid, 'div', { cls: 'rw-row-sub', text: '在 ' + (n.file.parent ? n.file.parent.path : '/') });
+        const mb = h(r, 'button', { cls: 'rw-btn rw-btn-sm', title: '移进这个项目文件夹' }); ic(mb, 'folder-input'); h(mb, 'span', { text: '搬进来' });
+        mb.addEventListener('click', async (e) => { e.stopPropagation(); await this.moveIntoFolder([n.file.path], cur); });
+        r.addEventListener('click', () => pl.openFile(n.file));
+        this.makeDraggable(r, n.file.path);
+      }
+    }
+    if (!folders.length && !shown.length && !away.length) {
       h(list, 'div', { cls: 'rw-empty-sm', text: rel ? '空文件夹。把文件拖到这里，或点右上角「导入」。' : '项目里还没有文件。可以先「新建文件夹」分好类，再把文件拖进对应文件夹。' });
     }
   }
@@ -3062,14 +3092,38 @@ class WorkbenchView extends ItemView {
     el.addEventListener('dragleave', (e) => { if (!el.contains(e.relatedTarget)) el.classList.remove('is-over'); });
     el.addEventListener('drop', async (e) => {
       el.classList.remove('is-over');
+      if (e.rwMoved) return;
       if (hasFiles(e)) { e.rwContext = { project: p.name, folder: folderPath }; return; }
-      const path = e.dataTransfer && e.dataTransfer.getData('text/rw-path');
-      if (!path) return;
-      e.preventDefault(); e.stopPropagation();
+      const paths = this.vaultDragPaths(e);
+      if (!paths.length) return;
+      e.preventDefault(); e.stopPropagation(); e.rwMoved = true;
       this.dragging = false;
-      const f = this.app.vault.getAbstractFileByPath(path);
-      if (f) await this.plugin.moveFileTo(f, folderPath);
+      await this.moveIntoFolder(paths, folderPath);
     });
+  }
+  /* 拖动的是库里的哪些文件：工作台卡片（text/rw-path）或 Obsidian 左边文件列表 */
+  vaultDragPaths(e) {
+    const out = [];
+    const rp = e.dataTransfer && e.dataTransfer.getData && e.dataTransfer.getData('text/rw-path');
+    if (rp) out.push(rp);
+    const d = this.app.dragManager && this.app.dragManager.draggable;
+    if (!out.length && d) {
+      if ((d.type === 'file' || d.type === 'folder') && d.file) out.push(d.file.path);
+      else if (d.type === 'files' && Array.isArray(d.files)) for (const f of d.files) if (f && f.path) out.push(f.path);
+    }
+    // 在 dragover 里拿不到 getData 的内容，只能看类型
+    if (!out.length && e.type === 'dragover' && e.dataTransfer && Array.from(e.dataTransfer.types || []).includes('text/rw-path')) out.push('?');
+    return out;
+  }
+  async moveIntoFolder(paths, folderPath) {
+    let n = 0;
+    for (const path of paths) {
+      const f = this.app.vault.getAbstractFileByPath(path);
+      if (!f) continue;
+      if (f.children) { if (folderPath !== f.path && !folderPath.startsWith(f.path + '/')) { await this.plugin.moveFolderTo(f, folderPath); n++; } }
+      else { await this.plugin.moveFileTo(f, folderPath); n++; }
+    }
+    return n;
   }
   folderMenu(e, p, f, r2) {
     e.preventDefault();
