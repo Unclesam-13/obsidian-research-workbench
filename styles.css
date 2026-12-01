@@ -5326,7 +5326,7 @@ input.rw-lw-extra { width: 100%; }
 .rw-main { display: contents; }
 .rw-root.rw-sidenav { display: flex !important; flex-direction: row !important; align-items: flex-start; gap: 22px; padding-left: 16px !important; }
 .rw-root.rw-sidenav > .rw-main { display: flex; flex-direction: column; flex: 1; min-width: 0; }
-.rw-root.rw-sidenav.rw-dash-mode > .rw-main { min-height: calc(var(--rw-vh, 100vh) - 32px); }
+.rw-root.rw-sidenav.rw-dash-mode > .rw-main { height: calc(var(--rw-vh, 100vh) - 32px); min-height: 0; }
 .rw-root.rw-sidenav.rw-mfmode > .rw-main { height: calc(var(--rw-vh, 100vh) - 18px); min-height: 0; }
 .rw-root.rw-sidenav.rw-mfmode > .rw-side { height: calc(var(--rw-vh, 100vh) - 36px); }
 .rw-sidenav .rw-mfhost { margin-left: 0; }
