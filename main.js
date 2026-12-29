@@ -4622,6 +4622,7 @@ class WorkbenchView extends ItemView {
     const sw = h(right, 'div', { cls: 'rw-plan-scope', title: '「只看计划」= 只显示 科研/计划.md 里的待办（在工作台里添加的待办都写在这里）；「全部」= 还包括各篇笔记、会议纪要里的 - [ ]' });
     this.seg(sw, [['mine', '只看计划'], ['all', '全部']], mineOnly ? 'mine' : 'all', (v) => { this.plugin.settings.planMineOnly = v === 'mine'; this.plugin.saveSettingsSoon(); this.render(); });
     this.btn(right, '添加待办', 'plus', () => this.plugin.addTaskModal({ date: today() }), 'mod-cta');
+    this.btn(right, '时刻任务', 'alarm-clock', () => this.plugin.openMomentWindow(), 'rw-moment-open');
     // 最上面一块：「日历 / 待办 / 画布」三选一，点按钮直接换掉这一块的内容
     const view = ['cal', 'todo', 'canvas'].includes(this.plugin.settings.planSide) ? this.plugin.settings.planSide : 'cal';
     const VT = { cal: ['日历', 'calendar-days'], todo: ['待办', 'check-square'], canvas: ['梳理想法 · 画布', 'brain'] };
@@ -26465,3 +26466,288 @@ Object.assign(WorkbenchView.prototype, {
     drawSecs();
   },
 });
+
+/* ═════════════════════ 计划 · 时刻任务（悬浮窗，可置顶） ═════════════════════
+ * 时刻任务 = 计划.md 里带「#时刻」的待办，写法和普通待办一样：- [ ] 开组会 📅 2026-12-29 ⏰ 14:30 #时刻 ➕ …
+ * 悬浮窗是 Obsidian 的独立小窗口（popout），可以拖动、改大小；「置顶」后 Obsidian 主窗口最小化了它也浮在最上面。 */
+const MOMENT_VIEW = 'rw-moment-view';
+const MOMENT_TAG_RE = /(^|\s)#时刻(?=\s|$)/;
+function momentRemote() {
+  const tries = [() => { const e = electronMod(); return e && e.remote; }, () => require('@electron/remote'), () => window.require && window.require('@electron/remote'), () => window.electron && window.electron.remote];
+  for (const f of tries) { try { const r = f(); if (r && r.BrowserWindow) return r; } catch (e) { /* next */ } }
+  return null;
+}
+function momentElectronWin(win) {
+  try {
+    if (win && win.electronWindow && win.electronWindow.setAlwaysOnTop) return win.electronWindow;
+    const remote = momentRemote();
+    if (!remote) return null;
+    if (win && win.__rwBwId) { const bw = remote.BrowserWindow.fromId(win.__rwBwId); if (bw) return bw; }
+    // 按 webContents 对上：popout 窗口的 document 和某个 BrowserWindow 的 webContents 是同一个
+    const all = remote.BrowserWindow.getAllWindows();
+    const main = remote.getCurrentWindow && remote.getCurrentWindow();
+    const t = win && win.document ? win.document.title : '';
+    return all.find((bw) => { try { return (!main || bw.id !== main.id) && bw.getTitle() === t; } catch (e) { return false; } }) || all.find((bw) => !main || bw.id !== main.id) || null;
+  } catch (e) { return null; }
+}
+function momentDiag(win) {
+  const out = [];
+  try { const e = electronMod(); out.push('electron: ' + (e ? Object.keys(e).join(',') : 'none')); } catch (e) { out.push('electron: ERR'); }
+  out.push('electronWindow: ' + typeof (win && win.electronWindow));
+  out.push('remote: ' + (momentRemote() ? 'ok' : 'none'));
+  return out.join(' | ');
+}
+class MomentTaskModal extends AddTaskModal {
+  onOpen() {
+    super.onOpen();
+    this.titleEl.setText('添加时刻任务');
+    this.modalEl.classList.add('rw-moment-addmodal');
+    const tip = h(this.contentEl, 'div', { cls: 'rw-muted rw-moment-tip', text: '时刻任务会出现在「时刻任务」悬浮窗里，按时间排好；到点会提醒。写法和待办一样，存在 计划.md（带 #时刻 标记）。' });
+    this.contentEl.prepend(tip);
+  }
+  async submit() {
+    if (this.busy) return;
+    if (!this.v.text.trim()) { new Notice('请填写要做什么'); return; }
+    this.busy = true;
+    try { await this.plugin.addTask(Object.assign({}, this.v, { text: this.v.text.trim() + ' #时刻' })); this.close(); } finally { this.busy = false; }
+  }
+}
+
+class MomentView extends ItemView {
+  constructor(leaf, plugin) { super(leaf); this.plugin = plugin; this.alerted = new Set(); }
+  getViewType() { return MOMENT_VIEW; }
+  getDisplayText() { return '时刻任务'; }
+  getIcon() { return 'alarm-clock'; }
+  async onOpen() {
+    this.containerEl.children[1].classList.add('rw-moment');
+    this.root = this.containerEl.children[1];
+    let t = null;
+    const soon = () => { clearTimeout(t); t = setTimeout(() => this.draw(), 400); };
+    this.registerEvent(this.app.metadataCache.on('changed', (f) => { if (f && f.path === this.plugin.planFilePath()) soon(); }));
+    this.registerEvent(this.app.vault.on('delete', soon));
+    this.registerInterval(window.setInterval(() => this.tick(), 20000));
+    await this.draw();
+    // 置顶：窗口刚弹出来时 Electron 窗口可能还没就绪，多试几次
+    for (const ms of [200, 800, 2000]) setTimeout(() => this.applyTop(), ms);
+  }
+  async onClose() { clear(this.root); }
+  win() { try { const r = this.leaf.getRoot && this.leaf.getRoot(); if (r && r.win) return r.win; } catch (e) { /* ignore */ } return this.containerEl.win || window; }
+  isPopout() { const ws = this.app.workspace; try { const r = this.leaf.getRoot && this.leaf.getRoot(); if (r && r !== ws.rootSplit && r !== ws.leftSplit && r !== ws.rightSplit) return true; } catch (e) { /* ignore */ } return this.win() !== window; }
+  applyTop() {
+    if (!this.isPopout()) { if (this.topBtn) this.topBtn.style.display = 'none'; return; }
+    const bw = momentElectronWin(this.win());
+    const on = this.plugin.settings.momentOnTop !== false;
+    let ok = false;
+    if (bw) {
+      const hs = [bw]; try { const r = momentRemote(); const b2 = r && r.BrowserWindow.fromId(bw.id); if (b2) hs.push(b2); } catch (e) { /* ignore */ }
+      for (const x of hs) { try { x.setAlwaysOnTop(on, on ? 'screen-saver' : 'normal'); ok = true; } catch (e) { try { x.setAlwaysOnTop(on); ok = true; } catch (e2) { /* ignore */ } } }
+    }
+    if (!ok && !this._diagShown) { this._diagShown = true; console.warn('[科研工作台] 时刻任务置顶不可用：', momentDiag(this.win())); }
+    this._topOk = ok;
+    if (this.topBtn) { this.topBtn.style.display = this.isPopout() ? '' : 'none'; this.topBtn.classList.toggle('is-active', on); this.topBtn.title = ok ? (on ? '已置顶：Obsidian 最小化了也浮在最上面（点一下取消）' : '点一下置顶') : '这台电脑上没法设置置顶'; }
+  }
+  async draw() {
+    const pl = this.plugin, root = this.root;
+    if (!root) return;
+    const keepVal = this.inp ? this.inp.value : '';
+    const hadFocus = this.inp && this.inp.ownerDocument.activeElement === this.inp;
+    clear(root);
+    const head = h(root, 'div', { cls: 'rw-moment-head' });
+    const ttl = h(head, 'div', { cls: 'rw-moment-ttl' });
+    ic(ttl, 'alarm-clock'); h(ttl, 'b', { text: '时刻任务' });
+    this.clockEl = h(ttl, 'span', { cls: 'rw-moment-clock' });
+    const tools = h(head, 'div', { cls: 'rw-moment-tools' });
+    const tb = (icon, title, fn) => { const b = h(tools, 'button', { cls: 'rw-iconbtn', title }); ic(b, icon); b.addEventListener('click', fn); return b; };
+    this.topBtn = tb('pin', '置顶', () => { pl.settings.momentOnTop = pl.settings.momentOnTop === false; pl.saveSettingsSoon(); this.applyTop(); new Notice(this._topOk ? (pl.settings.momentOnTop ? '时刻任务悬浮窗已置顶' : '已取消置顶') : '这台电脑上没法设置置顶（' + momentDiag(this.win()) + '）', this._topOk ? 3000 : 20000); });
+    tb('list-plus', '详细添加（日期、时间、小步骤、项目）', () => new MomentTaskModal(this.app, pl, { date: today(), time: '' }).open());
+    tb('calendar-check', '打开计划页', async () => { await pl.activateView(); const l = this.app.workspace.getLeavesOfType(VIEW_TYPE)[0]; if (l && l.view && l.view.switchTab) l.view.switchTab('plan'); try { window.focus(); } catch (e) { /* ignore */ } });
+    // 快速添加：和计划页的待办输入框一样回车就加；开头写时间（14:30 / 1430）就带上时间
+    const add = h(root, 'div', { cls: 'rw-moment-add' });
+    const inp = h(add, 'input', { attr: { type: 'text', placeholder: '14:30 开组会　回车添加到今天' } });
+    this.inp = inp;
+    inp.value = keepVal;
+    const go = async () => {
+      let v = inp.value.trim(); if (!v) return;
+      let time = '';
+      const m = v.match(/^(\d{1,2})[:：.](\d{2})\s*(.+)$/) || v.match(/^(\d{2})(\d{2})\s+(.+)$/);
+      if (m && Number(m[1]) < 24 && Number(m[2]) < 60) { time = pad(Number(m[1])) + ':' + m[2]; v = m[3].trim(); }
+      inp.value = '';
+      await pl.addTask({ text: v + ' #时刻', date: today(), time, project: '' });
+      setTimeout(() => this.inp && this.inp.focus(), 450);
+    };
+    inp.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); go(); } });
+    const ab = h(add, 'button', { cls: 'rw-btn rw-btn-sm mod-cta', title: '添加' }); ic(ab, 'plus');
+    ab.addEventListener('click', go);
+    if (hadFocus) setTimeout(() => inp.focus(), 0);
+    this.listEl = h(root, 'div', { cls: 'rw-moment-list' });
+    this.applyTop();
+    await this.drawList();
+  }
+  async drawList() {
+    const pl = this.plugin, list = this.listEl;
+    if (!list) return;
+    const idx = pl.buildIndex();
+    const all = (await pl.collectTasks(idx, true)).filter((t) => t.moment && t.status !== '~' && !(t.parentLine >= 0));
+    const td = today();
+    const now = new Date(), nowM = now.getHours() * 60 + now.getMinutes();
+    const mins = (t) => { const m = String(t.time || '').match(/(\d{1,2}):(\d{2})/); return m ? Number(m[1]) * 60 + Number(m[2]) : null; };
+    const byTime = (a, b) => (a.due || '9').localeCompare(b.due || '9') || (mins(a) == null ? 9999 : mins(a)) - (mins(b) == null ? 9999 : mins(b));
+    const open = all.filter((t) => !t.done);
+    const todayT = open.filter((t) => t.due === td || !t.due).sort(byTime);
+    const late = open.filter((t) => t.due && t.due < td).sort(byTime);
+    const later = open.filter((t) => t.due && t.due > td).sort(byTime);
+    const doneToday = all.filter((t) => t.done && (t.endDate === td || (t.due === td))).sort(byTime);
+    this._today = todayT;
+    clear(list);
+    if (this.clockEl) this.clockEl.textContent = pad(now.getHours()) + ':' + pad(now.getMinutes());
+    const nextT = todayT.find((t) => mins(t) != null && mins(t) >= nowM - 5);
+    const rel = (t) => {
+      const m = mins(t); if (m == null || t.due !== td) return '';
+      const d = m - nowM;
+      if (d > 60) return '还有 ' + Math.floor(d / 60) + ' 小时' + (d % 60 ? ' ' + (d % 60) + ' 分' : '');
+      if (d > 0) return '还有 ' + d + ' 分钟';
+      if (d === 0) return '就是现在';
+      return d > -60 ? '已过 ' + -d + ' 分钟' : '已过 ' + Math.floor(-d / 60) + ' 小时';
+    };
+    const row = (parent, t, cls) => {
+      const r = h(parent, 'div', { cls: 'rw-moment-row' + (cls ? ' ' + cls : '') + (t === nextT ? ' is-next' : '') + (t.done ? ' is-done' : '') });
+      const cb = h(r, 'input', { cls: 'task-list-item-checkbox', attr: { type: 'checkbox' } }); cb.checked = t.done;
+      cb.addEventListener('click', async (e) => { e.stopPropagation(); if (t.done) await pl.setTaskStatus(t, ' '); else await pl.completeTask(t); });
+      const tm = h(r, 'span', { cls: 'rw-moment-time', text: t.time || (t.due && t.due !== td ? t.due.slice(5) : '—') });
+      if (t.due && t.due !== td && t.time) tm.textContent = t.due.slice(5) + ' ' + t.time;
+      const mid = h(r, 'div', { cls: 'rw-moment-mid' });
+      h(mid, 'div', { cls: 'rw-moment-text', text: t.text });
+      const sub = [rel(t), t.projectName, t.kids ? t.kidsDone + '/' + t.kids + ' 步' : ''].filter(Boolean).join(' · ');
+      if (sub) h(mid, 'div', { cls: 'rw-moment-sub', text: sub });
+      r.addEventListener('click', () => new TaskModal(this.app, pl, t, () => this.draw()).open());
+      r.addEventListener('contextmenu', (e) => {
+        e.preventDefault();
+        const m = new Menu();
+        m.addItem((i) => i.setTitle('推迟 15 分钟').setIcon('clock').onClick(() => this.shift(t, 15)));
+        m.addItem((i) => i.setTitle('推迟 1 小时').setIcon('clock').onClick(() => this.shift(t, 60)));
+        m.addItem((i) => i.setTitle('改到明天').setIcon('calendar-plus').onClick(() => this.shift(t, 0, 1)));
+        m.addItem((i) => i.setTitle('不做了').setIcon('x').onClick(() => pl.setTaskStatus(t, '-')));
+        m.addItem((i) => i.setTitle('编辑…').setIcon('pencil').onClick(() => new TaskModal(this.app, pl, t, () => this.draw()).open()));
+        m.showAtMouseEvent(e);
+      });
+    };
+    const group = (title, arr, cls, collapsed) => {
+      if (!arr.length) return;
+      const g = h(list, 'div', { cls: 'rw-moment-group' + (cls ? ' ' + cls : '') });
+      const gh = h(g, 'div', { cls: 'rw-moment-ghead' });
+      h(gh, 'span', { text: title }); h(gh, 'span', { cls: 'rw-moment-n', text: String(arr.length) });
+      const body = h(g, 'div');
+      const key = 'momentFold_' + (cls || title);
+      const folded = collapsed && this[key] !== false || this[key] === true;
+      if (collapsed) { gh.classList.add('is-fold'); gh.addEventListener('click', () => { this[key] = !folded; this.drawList(); }); if (folded) { gh.classList.add('is-closed'); return; } }
+      for (const t of arr) row(body, t, cls);
+    };
+    if (!todayT.length && !late.length) {
+      const em = h(list, 'div', { cls: 'rw-moment-empty' });
+      h(em, 'div', { text: '今天还没有时刻任务' });
+      h(em, 'div', { cls: 'rw-muted', text: '在上面写「14:30 开组会」回车，或点 ＋ 详细添加' });
+    }
+    group('今天', todayT, 'is-today');
+    group('之前没做完的', late, 'is-late');
+    group('之后', later.slice(0, 30), 'is-later', true);
+    group('今天已完成', doneToday, 'is-donegrp', true);
+  }
+  async shift(t, addMin, addDay) {
+    const pl = this.plugin;
+    const data = await this.app.vault.read(t.file);
+    const lines = data.split('\n');
+    let ln = t.line; if (lines[ln] !== t.raw) { const j = lines.indexOf(t.raw); if (j >= 0) ln = j; else return new Notice('找不到这条了，可能已经改过'); }
+    let s = lines[ln];
+    let d = t.due ? parseDate(t.due) : new Date();
+    if (addDay) d = new Date(d.getTime() + addDay * 86400000);
+    let time = t.time;
+    if (addMin) {
+      const base = time ? time.split(':').map(Number) : [new Date().getHours(), new Date().getMinutes()];
+      let tot = base[0] * 60 + base[1] + addMin;
+      if (time && t.due && t.due < today()) { const n = new Date(); tot = n.getHours() * 60 + n.getMinutes() + addMin; d = new Date(); }
+      if (tot >= 1440) { tot -= 1440; d = new Date(d.getTime() + 86400000); }
+      time = pad(Math.floor(tot / 60)) + ':' + pad(tot % 60);
+    }
+    const ds = fmtDate(d);
+    s = /📅\s*\d{4}-\d{2}-\d{2}/.test(s) ? s.replace(/📅\s*\d{4}-\d{2}-\d{2}/, '📅 ' + ds) : s.replace(/(\s#时刻)/, ' 📅 ' + ds + '$1');
+    if (time) s = /⏰\s*\d{1,2}:\d{2}/.test(s) ? s.replace(/⏰\s*\d{1,2}:\d{2}/, '⏰ ' + time) : s.replace(/(📅 \d{4}-\d{2}-\d{2})/, '$1 ⏰ ' + time);
+    lines[ln] = s;
+    await this.app.vault.modify(t.file, lines.join('\n'));
+    new Notice('已改到 ' + (ds === today() ? '今天' : ds.slice(5)) + (time ? ' ' + time : ''));
+  }
+  /* 每 20 秒：更新时间、到点提醒 */
+  tick() {
+    const now = new Date(), nowM = now.getHours() * 60 + now.getMinutes(), td = today();
+    for (const t of this._today || []) {
+      const m = String(t.time || '').match(/(\d{1,2}):(\d{2})/);
+      if (!m || t.due !== td) continue;
+      const tm = Number(m[1]) * 60 + Number(m[2]);
+      const k = t.file.path + ':' + t.raw;
+      if (tm <= nowM && nowM - tm <= 2 && !this.alerted.has(k)) {
+        this.alerted.add(k);
+        new Notice('⏰ 时刻任务：' + t.time + ' ' + t.text, 15000);
+        try { const bw = this.isPopout() ? momentElectronWin(this.win()) : null; if (bw && bw.flashFrame) bw.flashFrame(true); } catch (e) { /* ignore */ }
+      }
+    }
+    this.drawList();
+  }
+}
+
+{
+  const P = module.exports.prototype;
+  // collectTasks：认出「#时刻」，显示时去掉这个标记
+  const oldCollect = P.collectTasks;
+  P.collectTasks = async function (index, withDone) {
+    const out = await oldCollect.call(this, index, withDone);
+    for (const t of out) if (MOMENT_TAG_RE.test(t.text)) { t.moment = true; t.text = t.text.replace(/\s*#时刻(?=\s|$)/g, '').trim(); }
+    // 小步骤数量（悬浮窗里显示 2/5 步）
+    const by = new Map(out.map((t) => [t.file.path + ':' + t.line, t]));
+    for (const t of out) if (t.parentLine >= 0) { const p = by.get(t.file.path + ':' + t.parentLine); if (p) { p.kids = (p.kids || 0) + 1; if (t.done) p.kidsDone = (p.kidsDone || 0) + 1; } }
+    for (const t of out) if (t.kids && !t.kidsDone) t.kidsDone = 0;
+    return out;
+  };
+  const oldOnload = P.onload;
+  P.onload = async function () {
+    await oldOnload.call(this);
+    this.registerView(MOMENT_VIEW, (leaf) => new MomentView(leaf, this));
+    this.addCommand({ id: 'open-moment-window', name: '时刻任务：打开悬浮窗', callback: () => this.openMomentWindow() });
+    this.addCommand({ id: 'add-moment-task', name: '时刻任务：添加', callback: () => new MomentTaskModal(this.app, this, { date: today() }).open() });
+  };
+  P.openMomentWindow = async function () {
+    const ex = this.app.workspace.getLeavesOfType(MOMENT_VIEW)[0];
+    if (ex) {
+      const w = ex.view && ex.view.containerEl.win;
+      this.app.workspace.revealLeaf(ex);
+      try { const bw = w && w !== window ? momentElectronWin(w) : null; if (bw) { if (bw.isMinimized()) bw.restore(); bw.show(); bw.focus(); } } catch (e) { /* ignore */ }
+      return;
+    }
+    let leaf = null;
+    const canPop = !IS_MOBILE && this.app.workspace.openPopoutLeaf;
+    if (canPop) {
+      const remote = momentRemote();
+      let before = [];
+      try { before = remote ? remote.BrowserWindow.getAllWindows().map((w) => w.id) : []; } catch (e) { before = []; }
+      const sz = this.settings.momentSize || { width: 380, height: 560 };
+      leaf = this.app.workspace.openPopoutLeaf({ size: sz });
+      await leaf.setViewState({ type: MOMENT_VIEW, active: true });
+      // 记下新弹出的 Electron 窗口，用来置顶
+      try {
+        if (remote) {
+          const nw = remote.BrowserWindow.getAllWindows().filter((w) => !before.includes(w.id)).pop();
+          const win = leaf.view && leaf.view.containerEl.win;
+          if (nw && win) {
+            win.__rwBwId = nw.id;
+            if (this.settings.momentPos) { try { nw.setPosition(this.settings.momentPos[0], this.settings.momentPos[1]); } catch (e) { /* ignore */ } }
+            const save = () => { try { const b = nw.getBounds(); this.settings.momentSize = { width: b.width, height: b.height }; this.settings.momentPos = [b.x, b.y]; this.saveSettingsSoon(); } catch (e) { /* ignore */ } };
+            nw.on('resized', save); nw.on('moved', save);
+          }
+          if (leaf.view && leaf.view.applyTop) leaf.view.applyTop();
+        }
+      } catch (e) { console.warn('[科研工作台] 时刻任务窗口置顶失败', e); }
+    } else {
+      leaf = this.app.workspace.getRightLeaf(false);
+      await leaf.setViewState({ type: MOMENT_VIEW, active: true });
+      this.app.workspace.revealLeaf(leaf);
+    }
+  };
+}

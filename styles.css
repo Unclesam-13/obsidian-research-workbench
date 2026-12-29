@@ -5510,3 +5510,36 @@ input.rw-lw-extra { width: 100%; }
 .rw-cladd-noai { display: flex; gap: 10px; align-items: center; justify-content: space-between; }
 .rw-cladd-noai .rw-btn { flex: none; }
 .rw-cladd-modal .rw-cladd-airow { margin: 0 0 10px; }
+
+/* ───── v0.31.0 时刻任务悬浮窗 ───── */
+.rw-moment { padding: 12px 14px 16px !important; display: flex; flex-direction: column; gap: 10px; }
+.rw-moment-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.rw-moment-ttl { display: flex; align-items: center; gap: 6px; font-size: 15px; }
+.rw-moment-ttl .rw-icon { color: var(--interactive-accent); }
+.rw-moment-clock { font-variant-numeric: tabular-nums; color: var(--text-muted); font-size: 13px; margin-left: 4px; }
+.rw-moment-tools { display: flex; gap: 2px; }
+.rw-moment-tools .rw-iconbtn.is-active { color: var(--interactive-accent); background: color-mix(in srgb, var(--interactive-accent) 15%, transparent); }
+.rw-moment-add { display: flex; gap: 6px; }
+.rw-moment-add input { flex: 1; min-width: 0; }
+.rw-moment-list { display: flex; flex-direction: column; gap: 12px; overflow-y: auto; flex: 1; min-height: 0; }
+.rw-moment-ghead { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--text-muted); margin-bottom: 4px; font-weight: 600; }
+.rw-moment-ghead.is-fold { cursor: pointer; }
+.rw-moment-ghead.is-fold::after { content: '▾'; font-size: 10px; }
+.rw-moment-ghead.is-fold.is-closed::after { content: '▸'; }
+.rw-moment-n { font-weight: 400; padding: 0 6px; border-radius: 99px; background: var(--background-modifier-hover); font-size: 11px; }
+.is-late > .rw-moment-ghead { color: var(--text-error); }
+.rw-moment-row { display: flex; align-items: flex-start; gap: 8px; padding: 7px 9px; border-radius: 9px; border: 1px solid var(--background-modifier-border); background: var(--background-primary); cursor: pointer; margin-bottom: 5px; }
+.rw-moment-row:hover { border-color: var(--interactive-accent); }
+.rw-moment-row.is-next { border-color: var(--interactive-accent); box-shadow: 0 0 0 1px var(--interactive-accent) inset; background: color-mix(in srgb, var(--interactive-accent) 8%, var(--background-primary)); }
+.rw-moment-row.is-done { opacity: .55; }
+.rw-moment-row.is-done .rw-moment-text { text-decoration: line-through; }
+.rw-moment-row input[type=checkbox] { margin-top: 3px; flex: none; }
+.rw-moment-time { font-variant-numeric: tabular-nums; font-weight: 700; font-size: 13px; min-width: 42px; color: var(--text-normal); padding-top: 1px; }
+.rw-moment-row.is-late .rw-moment-time { color: var(--text-error); }
+.rw-moment-mid { flex: 1; min-width: 0; }
+.rw-moment-text { font-size: 13.5px; line-height: 1.4; word-break: break-word; }
+.rw-moment-sub { font-size: 11.5px; color: var(--text-muted); margin-top: 2px; }
+.rw-moment-row.is-next .rw-moment-sub { color: var(--text-accent); }
+.rw-moment-empty { padding: 18px 10px; text-align: center; border: 1px dashed var(--background-modifier-border); border-radius: 10px; display: flex; flex-direction: column; gap: 4px; }
+.rw-moment-empty .rw-muted { font-size: 12px; }
+.rw-moment-tip { font-size: 12px; margin-bottom: 8px; }
