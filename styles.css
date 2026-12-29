@@ -5543,3 +5543,18 @@ input.rw-lw-extra { width: 100%; }
 .rw-moment-empty { padding: 18px 10px; text-align: center; border: 1px dashed var(--background-modifier-border); border-radius: 10px; display: flex; flex-direction: column; gap: 4px; }
 .rw-moment-empty .rw-muted { font-size: 12px; }
 .rw-moment-tip { font-size: 12px; margin-bottom: 8px; }
+
+/* ───── v0.32.0 梳理画布：嵌套子画布 ───── */
+.rw-td-nest { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 6px 12px 0; flex-wrap: wrap; }
+.rw-td.is-min .rw-td-nest { display: none; }
+.rw-td-crumbs { display: flex; align-items: center; gap: 3px; flex-wrap: wrap; font-size: 11.5px; color: var(--text-muted); min-width: 0; }
+.rw-td-crumb { font-size: 11.5px; padding: 1px 5px !important; height: auto !important; border-radius: 6px; background: transparent !important; box-shadow: none !important; border: none !important; color: var(--text-accent); cursor: pointer; }
+.rw-td-crumb:hover { background: var(--background-modifier-hover) !important; }
+.rw-td-crumb.is-cur { color: var(--text-normal); font-weight: 600; cursor: default; }
+.rw-td-csep { color: var(--text-faint); }
+.rw-td-ckids { color: var(--text-faint); margin-left: 4px; }
+.rw-td-nestbtns { display: flex; gap: 4px; }
+.rw-td-chip.is-enter.has-child { border-color: var(--interactive-accent); color: var(--text-accent); }
+.rw-td-chip:disabled { opacity: .45; cursor: default; }
+.rw-tdp-card { position: relative; }
+.rw-tdp-kids { position: absolute; top: 6px; left: 6px; font-size: 10.5px; padding: 1px 7px; border-radius: 99px; background: color-mix(in srgb, var(--interactive-accent) 85%, transparent); color: var(--text-on-accent); pointer-events: none; }

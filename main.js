@@ -4726,7 +4726,7 @@ class WorkbenchView extends ItemView {
     const go = async () => { const v = inp.value.trim(); this._tdpDraft = ''; inp.value = ''; try { await td.create(v); } catch (e) { new Notice('新建画布失败：' + (e.message || e)); } };
     inp.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); go(); } });
     const nb = h(row, 'button', { cls: 'rw-btn mod-cta' }); ic(nb, 'plus'); h(nb, 'span', { text: '新建' }); nb.addEventListener('click', go);
-    const list = td.recent();
+    const list = td.recentTop();
     if (!list.length) { h(sec.body, 'div', { cls: 'rw-empty-sm', text: '还没有画布。写个主题回车，开始第一张。' }); return; }
     const grid = h(sec.body, 'div', { cls: 'rw-tdp-grid' });
     const LIM = 12, all = !!this._tdpAll;
@@ -4741,15 +4741,15 @@ class WorkbenchView extends ItemView {
       const cnt = h(sub, 'span', { text: (ds ? ds.slice(5) : '') });
       h(sub, 'span', { cls: 'rw-tp-sp' });
       h(sub, 'span', { text: '改于 ' + relTime(f.stat.mtime) });
+      { const nk = td.descendants(f.path).length; if (nk) { const kb = h(card, 'span', { cls: 'rw-tdp-kids', text: nk + ' 张子画布' }); kb.title = '这张画布下面有 ' + nk + ' 张子画布'; } }
       const del = h(card, 'button', { cls: 'rw-tdp-del', attr: { 'aria-label': '删除这张画布' } });
       ic(del, 'trash-2');
       const remove = async () => {
-        const ok = await this.plugin.confirmDelete({ title: '删除画布', lines: ['删除「' + f.basename + '」这张画布？', '画布上的节点会一起删掉。'], confirmText: '删除' });
+        const kids = td.descendants(f.path);
+        const ok = await this.plugin.confirmDelete({ title: '删除画布', lines: ['删除「' + f.basename + '」这张画布？', '画布上的节点会一起删掉。'].concat(kids.length ? ['它下面的 ' + kids.length + ' 张子画布也会一起删掉。'] : []), confirmText: '删除' });
         if (!ok) return;
-        if (td.file && td.file.path === f.path) td.close();
-        for (const l of this.app.workspace.getLeavesOfType('canvas')) if (l.view && l.view.file && l.view.file.path === f.path) l.detach();
-        await this.plugin.trash(f);
-        new Notice('🗑 已删除画布：' + f.basename);
+        const n = await this.plugin.trashCanvasTree(f);
+        new Notice('🗑 已删除画布：' + f.basename + (n > 1 ? '（含 ' + (n - 1) + ' 张子画布）' : ''));
         this.render();
       };
       del.addEventListener('click', (e) => { e.stopPropagation(); remove(); });
@@ -20492,7 +20492,7 @@ class ThoughtStartModal extends Modal {
     const recBox = h(contentEl, 'div');
     const drawRecent = () => {
       recBox.empty();
-      const rec = this.td.recent();
+      const rec = this.td.recentTop();
       if (!rec.length) return;
       h(recBox, 'div', { cls: 'rw-td-mlabel', text: '或者接着之前的（' + rec.length + ' 张）' });
       const list = h(recBox, 'div', { cls: 'rw-td-recent' });
@@ -20504,11 +20504,10 @@ class ThoughtStartModal extends Modal {
         const del = h(it, 'button', { cls: 'rw-td-rdel', attr: { 'aria-label': '删除这张画布' } });
         ic(del, 'trash-2');
         const remove = async () => {
-          const ok = await this.td.plugin.confirmDelete({ title: '删除画布', lines: ['删除「' + f.basename + '」这张画布？', '画布上的节点会一起删掉。'], confirmText: '删除' });
+          const kids = this.td.descendants(f.path);
+          const ok = await this.td.plugin.confirmDelete({ title: '删除画布', lines: ['删除「' + f.basename + '」这张画布？', '画布上的节点会一起删掉。'].concat(kids.length ? ['它下面的 ' + kids.length + ' 张子画布也会一起删掉。'] : []), confirmText: '删除' });
           if (!ok) return;
-          if (this.td.file && this.td.file.path === f.path) this.td.close();
-          for (const l of this.app.workspace.getLeavesOfType('canvas')) if (l.view && l.view.file && l.view.file.path === f.path) l.detach();
-          await this.td.plugin.trash(f);
+          await this.td.plugin.trashCanvasTree(f);
           new Notice('🗑 已删除画布：' + f.basename);
           drawRecent();
         };
@@ -26749,5 +26748,185 @@ class MomentView extends ItemView {
       await leaf.setViewState({ type: MOMENT_VIEW, active: true });
       this.app.workspace.revealLeaf(leaf);
     }
+  };
+}
+
+/* ═════════════════════ 梳理画布 · 嵌套子画布 ═════════════════════
+ * 选中一个节点 →「进入子画布」：第一次会新建一张子画布（科研/思路梳理/子画布/<上层画布名>/<节点文字>.canvas），
+ * 父节点末尾加一行 [[子画布|▸ 进入子画布]]，子画布第一个节点带 [[上层|↖ 返回上一层]]，在画布里直接点链接也能跳。
+ * 层级关系记在设置 tdTree：{ 子画布路径: { parent: 上层路径, node: 节点 id } }。 */
+{
+  const T = ThoughtDump.prototype;
+  T.subDir = function () { return normalizePath(this.folder() + '/子画布'); };
+  T.isSub = function (f) { return !!f && f.path.startsWith(this.subDir() + '/'); };
+  T.recentTop = function () { return this.recent().filter((f) => !this.isSub(f)); };
+  T.tree = function () { const st = this.plugin.settings; if (!st.tdTree || typeof st.tdTree !== 'object') st.tdTree = {}; return st.tdTree; };
+  T.parentOf = function (path) {
+    const e = this.tree()[path];
+    if (!e) return null;
+    const f = this.app.vault.getAbstractFileByPath(e.parent);
+    return f instanceof TFile ? { file: f, node: e.node } : null;
+  };
+  T.childrenOf = function (path) {
+    const t = this.tree();
+    return Object.keys(t).filter((k) => t[k].parent === path).map((k) => this.app.vault.getAbstractFileByPath(k)).filter((f) => f instanceof TFile);
+  };
+  T.descendants = function (path) {
+    const out = [];
+    const walk = (p) => { for (const c of this.childrenOf(p)) if (!out.includes(c)) { out.push(c); walk(c.path); } };
+    walk(path);
+    return out;
+  };
+  T.crumbs = function (f) {
+    const out = [];
+    let cur = f, guard = 0;
+    while (cur && guard++ < 20) { out.unshift(cur); const p = this.parentOf(cur.path); cur = p ? p.file : null; }
+    return out;
+  };
+  T.nodeTitle = function (t) {
+    return String(t || '').replace(/\[\[[^\]]*\|[▸↖][^\]]*\]\]/g, '').replace(/^#+\s*/gm, '').replace(/\s+/g, ' ').trim();
+  };
+  /* 这个节点已经有子画布了吗（先看 tdTree，再看节点文字里的 ▸ 链接） */
+  T.childOfNode = function (nodeId, text) {
+    const t = this.tree();
+    const k = Object.keys(t).find((p) => t[p].parent === (this.file && this.file.path) && t[p].node === nodeId);
+    if (k) { const f = this.app.vault.getAbstractFileByPath(k); if (f instanceof TFile) return f; }
+    const m = String(text || '').match(/\[\[([^\]|]+?\.canvas)\|▸/);
+    if (m) { const f = this.app.metadataCache.getFirstLinkpathDest(m[1], this.file ? this.file.path : '') || this.app.vault.getAbstractFileByPath(m[1]); if (f instanceof TFile) return f; }
+    return null;
+  };
+  T.leafOf = function (f) { return this.app.workspace.getLeavesOfType('canvas').find((l) => l.view && l.view.file && l.view.file.path === f.path) || null; };
+  /* 在当前这个画布标签里换成另一张画布（像点进文件夹一样） */
+  T.goTo = async function (f, focusNode) {
+    const leaf = (this.file && this.leafOf(this.file)) || this.app.workspace.getLeaf('tab');
+    await leaf.openFile(f);
+    this.app.workspace.setActiveLeaf(leaf, { focus: false });
+    this.attach(f);
+    if (focusNode) setTimeout(() => {
+      try { const c = leaf.view.canvas; const n = c && c.nodes && c.nodes.get(focusNode); if (n) { c.deselectAll && c.deselectAll(); c.select && c.select(n); if (c.zoomToSelection) c.zoomToSelection(); } } catch (e) { /* ignore */ }
+    }, 300);
+  };
+  T.enter = async function () {
+    if (!this.file) return;
+    const data = await this.readData();
+    const sel = this.selectedNode(data);
+    if (!sel) { new Notice('先在画布里点选一个节点，再进入它的子画布'); return; }
+    const full = data.nodes.find((n) => n.id === sel.id) || sel;
+    let child = this.childOfNode(full.id, full.text);
+    if (!child) {
+      const title = this.nodeTitle(full.text) || (full.type === 'file' ? String(full.file || '').split('/').pop() : '子画布');
+      const safe = title.replace(/[\\/:*?"<>|#^[\]]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 40) || '子画布';
+      const dir = normalizePath(this.subDir() + '/' + this.file.basename.replace(/[\\/:*?"<>|#^[\]]/g, ' ').trim());
+      await this.plugin.ensureFolder(dir);
+      let path = normalizePath(dir + '/' + safe + '.canvas');
+      for (let i = 2; this.app.vault.getAbstractFileByPath(path); i++) path = normalizePath(dir + '/' + safe + ' ' + i + '.canvas');
+      const head = '## ' + title + '\n\n[[' + this.file.path + '|↖ 返回上一层：' + this.file.basename.replace(/^\d{4}-\d{2}-\d{2} \d{4} /, '') + ']]';
+      child = await this.app.vault.create(path, JSON.stringify({ nodes: [{ id: tdId(), type: 'text', text: head, x: 0, y: 0, width: 420, height: 120, color: '6' }], edges: [] }, null, '\t'));
+      // 父节点末尾加「▸ 进入子画布」链接，节点稍微加高
+      const link = '\n\n[[' + child.path + '|▸ 进入子画布]]';
+      if (full.type === 'text') {
+        const c = this.liveCanvas();
+        const ln = c && c.nodes && c.nodes.get(full.id);
+        if (ln && ln.setText) {
+          ln.setText(String(full.text || '') + link);
+          try { if (ln.resize) ln.resize({ width: ln.width, height: ln.height + 34 }); } catch (e) { /* ignore */ }
+          if (c.requestSave) c.requestSave();
+        } else {
+          await this.app.vault.process(this.file, (s) => {
+            let d; try { d = JSON.parse(s || '{}'); } catch (e) { return s; }
+            const n = (d.nodes || []).find((x) => x.id === full.id);
+            if (n) { n.text = String(n.text || '') + link; n.height = (n.height || 60) + 34; }
+            return JSON.stringify(d, null, '\t');
+          });
+        }
+      }
+      this.tree()[child.path] = { parent: this.file.path, node: full.id };
+      this.plugin.saveSettingsSoon();
+      new Notice('已建子画布：' + title);
+    }
+    await this.goTo(child);
+  };
+  T.goUp = async function () {
+    const p = this.file && this.parentOf(this.file.path);
+    if (!p) return;
+    await this.goTo(p.file, p.node);
+  };
+
+  /* 悬浮窗口里加一行：层级面包屑 + 上一层 + 进入子画布 */
+  const oldBuild = T.build;
+  T.build = function () {
+    oldBuild.call(this);
+    const body = this.el.querySelector('.rw-td-body');
+    const nest = h(this.el, 'div', { cls: 'rw-td-nest' });
+    this.el.insertBefore(nest, body);
+    this.crumbEl = h(nest, 'div', { cls: 'rw-td-crumbs' });
+    const btns = h(nest, 'div', { cls: 'rw-td-nestbtns' });
+    this.upBtn = h(btns, 'button', { cls: 'rw-td-chip', text: '↖ 上一层', title: '回到上一层画布，并选中进来的那个节点' });
+    this.upBtn.addEventListener('click', () => this.goUp());
+    this.enterBtn = h(btns, 'button', { cls: 'rw-td-chip is-enter', text: '▸ 进入子画布', title: '选中一个节点后点这里（或在输入框按 Alt+Enter），进入它下面的一层画布；没有就新建' });
+    this.enterBtn.addEventListener('click', () => this.enter());
+    this.ta.addEventListener('keydown', (e) => { if (e.key === 'Enter' && e.altKey && !e.isComposing) { e.preventDefault(); e.stopImmediatePropagation(); this.enter(); } }, true);
+  };
+  const oldHead = T.refreshHead;
+  T.refreshHead = function () {
+    oldHead.call(this);
+    if (!this.el || !this.file || !this.crumbEl) return;
+    clear(this.crumbEl);
+    const cs = this.crumbs(this.file);
+    cs.forEach((f, i) => {
+      if (i) h(this.crumbEl, 'span', { cls: 'rw-td-csep', text: '›' });
+      const nm = f.basename.replace(/^\d{4}-\d{2}-\d{2} \d{4} /, '') || '画布';
+      const b = h(this.crumbEl, i === cs.length - 1 ? 'span' : 'button', { cls: 'rw-td-crumb' + (i === cs.length - 1 ? ' is-cur' : ''), text: nm.length > 12 ? nm.slice(0, 12) + '…' : nm, title: f.path });
+      if (i < cs.length - 1) b.addEventListener('click', () => this.goTo(f));
+    });
+    const kids = this.childrenOf(this.file.path).length;
+    if (kids) h(this.crumbEl, 'span', { cls: 'rw-td-ckids', text: '· ' + kids + ' 个子画布' });
+    this.upBtn.style.display = this.parentOf(this.file.path) ? '' : 'none';
+  };
+  const oldTarget = T.updateTarget;
+  T.updateTarget = function () {
+    oldTarget.call(this);
+    if (!this.enterBtn) return;
+    const c = this.liveCanvas();
+    let n = null;
+    if (c && c.selection && c.selection.size === 1) { const x = [...c.selection][0]; if (x && !x.from) n = x; }
+    if (n && n.text != null && this.targetEl && /^接在「/.test(this.targetEl.textContent)) this.targetEl.textContent = '接在「' + this.nodeTitle(n.text).slice(0, 14) + '」后面';
+    this.enterBtn.disabled = !n;
+    const has = n && this.childOfNode(n.id, n.text);
+    this.enterBtn.textContent = has ? '▸ 进入子画布' : '▸ 建子画布并进入';
+    this.enterBtn.classList.toggle('has-child', !!has);
+  };
+
+  /* 改名 / 移动画布时更新层级关系 */
+  const P = module.exports.prototype;
+  const oldOnload2 = P.onload;
+  P.onload = async function () {
+    await oldOnload2.call(this);
+    this.registerEvent(this.app.vault.on('rename', (f, oldPath) => {
+      const t = this.settings.tdTree;
+      if (!t || !f || !String(oldPath).endsWith('.canvas')) return;
+      let ch = false;
+      if (t[oldPath]) { t[f.path] = t[oldPath]; delete t[oldPath]; ch = true; }
+      for (const k of Object.keys(t)) if (t[k].parent === oldPath) { t[k].parent = f.path; ch = true; }
+      if (ch) this.saveSettingsSoon();
+    }));
+  };
+  /* 删除一张画布时连同它下面的子画布 */
+  P.trashCanvasTree = async function (f) {
+    const td = this.thought;
+    const all = [f].concat(td.descendants(f.path));
+    for (const x of all) {
+      if (td.file && td.file.path === x.path) td.close();
+      for (const l of this.app.workspace.getLeavesOfType('canvas')) if (l.view && l.view.file && l.view.file.path === x.path) l.detach();
+      const dir = x.parent;
+      await this.trash(x);
+      delete td.tree()[x.path];
+      // 子画布文件夹空了就一起收走
+      try { if (dir && dir.path.startsWith(td.subDir() + '/') && !dir.children.length) await this.app.vault.trash(dir, true).catch(() => this.app.vault.trash(dir, false)); } catch (e) { /* ignore */ }
+    }
+    // 这张画布自己的子画布文件夹（子画布/<画布名>/）空了也收走
+    try { const own = this.app.vault.getAbstractFileByPath(normalizePath(td.subDir() + '/' + f.basename)); if (own && own.children && !own.children.length) await this.app.vault.trash(own, true); } catch (e) { /* ignore */ }
+    this.saveSettingsSoon();
+    return all.length;
   };
 }
