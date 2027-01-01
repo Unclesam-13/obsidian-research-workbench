@@ -5567,3 +5567,6 @@ input.rw-lw-extra { width: 100%; }
 .rw-td-pvfoot { font-size: 11.5px; color: var(--text-muted); margin-top: 6px; }
 .rw-td-pvlist { margin: 6px 0 0; padding-left: 18px; font-size: 12px; color: var(--text-normal); }
 .rw-td-pvlist li { margin: 1px 0; }
+/* v0.32.2 画布任务节点 */
+.canvas-node .task-list-item.is-checked, .canvas-node li[data-task="x"] { color: var(--text-muted); text-decoration: line-through; }
+.canvas-node input.task-list-item-checkbox { cursor: pointer; }

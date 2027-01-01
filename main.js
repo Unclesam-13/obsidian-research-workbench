@@ -26994,27 +26994,108 @@ class MomentView extends ItemView {
     await oldOnload3.call(this);
     const td = this.thought;
     let t = null, cur = null;
-    const linkOf = (el) => el && el.closest && el.closest('.canvas-node a.internal-link');
-    this.registerDomEvent(document, 'mouseover', (e) => {
-      const a = linkOf(e.target);
-      if (!a || a === cur) return;
-      const href = a.getAttribute('data-href') || a.getAttribute('href') || '';
-      if (!/\.canvas$/i.test(href.split('#')[0])) return;
-      cur = a;
+    const inRect = (r, x, y) => x >= r.left - 2 && x <= r.right + 2 && y >= r.top - 2 && y <= r.bottom + 2;
+    // 没选中的画布节点里，链接收不到鼠标事件：按鼠标位置判断是不是在「▸ 进入子画布」链接上
+    const linkAt = (e) => {
+      const nodeEl = e.target && e.target.closest && e.target.closest('.canvas-node');
+      if (!nodeEl) return null;
+      for (const a of nodeEl.querySelectorAll('a.internal-link')) {
+        const href = (a.getAttribute('data-href') || a.getAttribute('href') || '').split('#')[0];
+        if (!/\.canvas$/i.test(href)) continue;
+        for (const r of a.getClientRects()) if (inRect(r, e.clientX, e.clientY)) return { a, href };
+      }
+      return null;
+    };
+    let last = 0;
+    this.registerDomEvent(document, 'mousemove', (e) => {
+      const now = Date.now(); if (now - last < 60) return; last = now;
+      const hit = linkAt(e);
+      if (!hit) { if (cur) { cur = null; clearTimeout(t); td.hidePreview(); } return; }
+      if (hit.a === cur) return;
+      cur = hit.a;
       clearTimeout(t);
       t = setTimeout(() => {
-        const leaf = this.app.workspace.getLeavesOfType('canvas').find((l) => l.view && l.view.containerEl.contains(a));
+        if (cur !== hit.a) return;
+        const leaf = this.app.workspace.getLeavesOfType('canvas').find((l) => l.view && l.view.containerEl.contains(hit.a));
         const from = leaf && leaf.view.file ? leaf.view.file.path : '';
-        const f = this.app.metadataCache.getFirstLinkpathDest(href.split('#')[0], from) || this.app.vault.getAbstractFileByPath(href);
-        if (f instanceof TFile && td.isOurs(f)) td.previewFile(f, a.getBoundingClientRect());
-      }, 300);
-    });
-    this.registerDomEvent(document, 'mouseout', (e) => {
-      const a = linkOf(e.target);
-      if (!a || a !== cur) return;
-      if (e.relatedTarget && a.contains(e.relatedTarget)) return;
-      cur = null; clearTimeout(t); td.hidePreview();
+        const f = this.app.metadataCache.getFirstLinkpathDest(hit.href, from) || this.app.vault.getAbstractFileByPath(hit.href);
+        if (f instanceof TFile && td.isOurs(f)) td.previewFile(f, hit.a.getBoundingClientRect());
+      }, 350);
     });
     this.register(() => td.hidePreview(true));
+  };
+}
+
+/* ═════ 画布节点右键：设为任务 - [ ] / 完成 / 取消任务（任何画布都能用） ═════ */
+{
+  const TASK_RE = /^(\s*)[-*+]\s\[(.)\]\s?/;
+  const nodeText = (n) => (n && typeof n.text === 'string' ? n.text : null);
+  const setNodeText = (n, t) => { if (n.setText) n.setText(t); else { n.text = t; if (n.render) n.render(); } };
+  const firstLine = (t) => { const i = t.indexOf('\n'); return i < 0 ? [t, ''] : [t.slice(0, i), t.slice(i)]; };
+  const makeTask = (t) => { const [a, rest] = firstLine(t); return '- [ ] ' + a.replace(/^#+\s*/, '').trim() + rest; };
+  const makeAllTasks = (t) => t.split('\n').map((l) => (!l.trim() || TASK_RE.test(l) || /^\[\[.*\|[▸↖]/.test(l.trim()) ? l : '- [ ] ' + l.replace(/^#+\s*/, '').replace(/^\s*[-*+]\s+/, '').trim())).join('\n');
+  const setDone = (t, done) => { const [a, rest] = firstLine(t); return a.replace(TASK_RE, (m, sp) => sp + '- [' + (done ? 'x' : ' ') + '] ') + rest; };
+  const unTask = (t) => t.split('\n').map((l) => l.replace(TASK_RE, '$1')).join('\n');
+  const addItems = (menu, nodes, canvas) => {
+    const ns = nodes.filter((n) => nodeText(n) != null && !n.from);
+    if (!ns.length) return;
+    const isTask = (n) => TASK_RE.test(nodeText(n));
+    const apply = (fn) => {
+      for (const n of ns) setNodeText(n, fn(nodeText(n), n));
+      const c = canvas || (ns[0] && ns[0].canvas);
+      if (c && c.requestSave) c.requestSave();
+    };
+    const tasks = ns.filter(isTask), plain = ns.filter((n) => !isTask(n));
+    const label = ns.length > 1 ? '（' + ns.length + ' 个节点）' : '';
+    menu.addSeparator();
+    if (plain.length) {
+      menu.addItem((i) => i.setTitle('设为任务 - [ ]' + label).setIcon('square-check').onClick(() => apply((t) => (TASK_RE.test(t) ? t : makeTask(t)))));
+      if (plain.some((n) => nodeText(n).split('\n').filter((l) => l.trim()).length > 1))
+        menu.addItem((i) => i.setTitle('每一行都设为任务').setIcon('list-checks').onClick(() => apply(makeAllTasks)));
+    }
+    if (tasks.length) {
+      const allDone = tasks.every((n) => /^\s*[-*+]\s\[[xX]\]/.test(nodeText(n)));
+      menu.addItem((i) => i.setTitle(allDone ? '标为未完成' : '标为完成 ✓').setIcon(allDone ? 'square' : 'check-square').onClick(() => apply((t) => (TASK_RE.test(t) ? setDone(t, !allDone) : t))));
+      menu.addItem((i) => i.setTitle('取消任务（去掉勾选框）').setIcon('x-square').onClick(() => apply(unTask)));
+    }
+  };
+  const P = module.exports.prototype;
+  const oldOnload4 = P.onload;
+  P.onload = async function () {
+    await oldOnload4.call(this);
+    this.registerEvent(this.app.workspace.on('canvas:node-menu', (menu, node) => { try { addItems(menu, [node], node && node.canvas); } catch (e) { console.warn('[科研工作台] 画布任务菜单', e); } }));
+    this.registerEvent(this.app.workspace.on('canvas:selection-menu', (menu, canvas) => { try { addItems(menu, [...((canvas && canvas.selection) || [])], canvas); } catch (e) { console.warn('[科研工作台] 画布任务菜单', e); } }));
+    // 画布里直接点勾选框：切换完成（Obsidian 画布卡片里的勾选框默认点了不写回）
+    const cbAt = (e) => {
+      const direct = e.target && e.target.closest && e.target.closest('.canvas-node input.task-list-item-checkbox');
+      if (direct) return direct;
+      const nodeEl = e.target && e.target.closest && e.target.closest('.canvas-node');
+      if (!nodeEl || nodeEl.querySelector('.is-editing, .cm-editor')) return null;
+      for (const cb of nodeEl.querySelectorAll('input.task-list-item-checkbox')) { const r = cb.getBoundingClientRect(); if (e.clientX >= r.left - 3 && e.clientX <= r.right + 3 && e.clientY >= r.top - 3 && e.clientY <= r.bottom + 3) return cb; }
+      return null;
+    };
+    let downCb = null;
+    this.registerDomEvent(document, 'pointerdown', (e) => { downCb = e.button === 0 ? cbAt(e) : null; if (downCb) { e.preventDefault(); e.stopPropagation(); } }, true);
+    this.registerDomEvent(document, 'click', (e) => {
+      const cb = cbAt(e);
+      if (!cb || cb !== downCb) { if (cb) { e.preventDefault(); e.stopPropagation(); } return; }
+      downCb = null;
+      const el = cb.closest('.canvas-node');
+      const leaf = this.app.workspace.getLeavesOfType('canvas').find((l) => l.view && l.view.containerEl.contains(el));
+      const c = leaf && leaf.view.canvas;
+      if (!c || !c.nodes) return;
+      const node = [...c.nodes.values()].find((n) => n.nodeEl === el);
+      const t = nodeText(node);
+      if (t == null) return;
+      // 第几个勾选框 → 第几条任务行
+      const boxes = [...el.querySelectorAll('input.task-list-item-checkbox')];
+      const k = boxes.indexOf(cb);
+      const lines = t.split('\n');
+      let seen = -1;
+      for (let i = 0; i < lines.length; i++) if (TASK_RE.test(lines[i])) { seen++; if (seen === k) { const done = /\[[xX]\]/.test(lines[i].match(TASK_RE)[0]); lines[i] = lines[i].replace(TASK_RE, (m, sp) => sp + '- [' + (done ? ' ' : 'x') + '] '); break; } }
+      e.preventDefault(); e.stopPropagation();
+      setNodeText(node, lines.join('\n'));
+      if (c.requestSave) c.requestSave();
+    }, true);
   };
 }
