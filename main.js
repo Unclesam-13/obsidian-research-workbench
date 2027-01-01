@@ -26930,3 +26930,91 @@ class MomentView extends ItemView {
     return all.length;
   };
 }
+
+/* ═════ 子画布预览：鼠标放在「▸ 进入子画布」按钮 / 节点里的链接上，弹出缩略图 ═════ */
+{
+  const T = ThoughtDump.prototype;
+  T.previewFile = async function (f, rect, doc) {
+    this.hidePreview(true);
+    if (!(f instanceof TFile)) return;
+    doc = doc || document;
+    const win = doc.defaultView || window;
+    const pv = (this.pvEl = h(doc.body, 'div', { cls: 'rw-td-preview' }));
+    const W = 340;
+    let x = rect.left, y = rect.bottom + 8;
+    if (x + W > win.innerWidth - 8) x = win.innerWidth - W - 8;
+    if (y + 300 > win.innerHeight - 8) y = Math.max(8, rect.top - 300 - 8);
+    pv.style.left = Math.max(8, x) + 'px'; pv.style.top = y + 'px';
+    const head = h(pv, 'div', { cls: 'rw-td-pvhead' });
+    ic(h(head, 'span'), 'layout-dashboard');
+    h(head, 'b', { text: f.basename.replace(/^\d{4}-\d{2}-\d{2} \d{4} /, '') });
+    const thumb = h(pv, 'div', { cls: 'rw-tdp-thumb rw-td-pvthumb' });
+    const foot = h(pv, 'div', { cls: 'rw-td-pvfoot', text: '读取中…' });
+    pv.addEventListener('mouseenter', () => clearTimeout(this._pvHideT));
+    pv.addEventListener('mouseleave', () => this.hidePreview());
+    pv.addEventListener('click', () => { this.hidePreview(true); this.goTo(f); });
+    let d = {};
+    try { d = JSON.parse((await this.app.vault.cachedRead(f)) || '{}'); } catch (e) { d = {}; }
+    if (this.pvEl !== pv) return;
+    drawCanvasThumb(thumb, d);
+    const ns = (d.nodes || []).filter((n) => n.type !== 'group');
+    const kids = this.childrenOf(f.path).length;
+    foot.textContent = ns.length + ' 个节点' + (kids ? ' · 下面还有 ' + kids + ' 张子画布' : '') + ' · 改于 ' + relTime(f.stat.mtime) + ' · 点击进入';
+    const items = ns.filter((n) => n.type === 'text').map((n) => this.nodeTitle(n.text)).filter((t) => t && !/^↖/.test(t)).slice(1, 6);
+    if (items.length) { const ul = h(pv, 'ul', { cls: 'rw-td-pvlist' }); for (const t of items) h(ul, 'li', { text: t.length > 40 ? t.slice(0, 40) + '…' : t }); }
+  };
+  T.hidePreview = function (now) {
+    clearTimeout(this._pvHideT);
+    const go = () => { if (this.pvEl) { this.pvEl.remove(); this.pvEl = null; } };
+    if (now) go(); else this._pvHideT = setTimeout(go, 180);
+  };
+  // 悬浮框里的「▸ 进入子画布」按钮
+  const oldBuild2 = T.build;
+  T.build = function () {
+    oldBuild2.call(this);
+    if (!this.enterBtn) return;
+    let t = null;
+    this.enterBtn.addEventListener('mouseenter', () => {
+      clearTimeout(t);
+      t = setTimeout(async () => {
+        const c = this.liveCanvas();
+        if (!c || !c.selection || c.selection.size !== 1) return;
+        const n = [...c.selection][0];
+        const f = n && !n.from ? this.childOfNode(n.id, n.text) : null;
+        if (f) this.previewFile(f, this.enterBtn.getBoundingClientRect());
+      }, 250);
+    });
+    this.enterBtn.addEventListener('mouseleave', () => { clearTimeout(t); this.hidePreview(); });
+    this.enterBtn.addEventListener('click', () => this.hidePreview(true));
+  };
+  // 画布节点里的「▸ 进入子画布 / ↖ 返回上一层」链接
+  const P = module.exports.prototype;
+  const oldOnload3 = P.onload;
+  P.onload = async function () {
+    await oldOnload3.call(this);
+    const td = this.thought;
+    let t = null, cur = null;
+    const linkOf = (el) => el && el.closest && el.closest('.canvas-node a.internal-link');
+    this.registerDomEvent(document, 'mouseover', (e) => {
+      const a = linkOf(e.target);
+      if (!a || a === cur) return;
+      const href = a.getAttribute('data-href') || a.getAttribute('href') || '';
+      if (!/\.canvas$/i.test(href.split('#')[0])) return;
+      cur = a;
+      clearTimeout(t);
+      t = setTimeout(() => {
+        const leaf = this.app.workspace.getLeavesOfType('canvas').find((l) => l.view && l.view.containerEl.contains(a));
+        const from = leaf && leaf.view.file ? leaf.view.file.path : '';
+        const f = this.app.metadataCache.getFirstLinkpathDest(href.split('#')[0], from) || this.app.vault.getAbstractFileByPath(href);
+        if (f instanceof TFile && td.isOurs(f)) td.previewFile(f, a.getBoundingClientRect());
+      }, 300);
+    });
+    this.registerDomEvent(document, 'mouseout', (e) => {
+      const a = linkOf(e.target);
+      if (!a || a !== cur) return;
+      if (e.relatedTarget && a.contains(e.relatedTarget)) return;
+      cur = null; clearTimeout(t); td.hidePreview();
+    });
+    this.register(() => td.hidePreview(true));
+  };
+}
