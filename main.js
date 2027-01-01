@@ -27099,3 +27099,256 @@ class MomentView extends ItemView {
     }, true);
   };
 }
+
+/* ═════ 梳理画布：子节点整枝搬进 / 搬出子画布 + 进入子画布时左右分屏 ═════ */
+{
+  const T = ThoughtDump.prototype;
+  const titleOf = (f) => (f ? f.basename.replace(/^\d{4}-\d{2}-\d{2} \d{4} /, '') : '');
+
+  /* 给某个节点准备子画布：有就返回，没有就新建（从原 enter 里拆出来） */
+  T.ensureChild = async function (full, srcFile) {
+    srcFile = srcFile || this.file;
+    const saved = this.file; this.file = srcFile;
+    let child = this.childOfNode(full.id, full.text);
+    this.file = saved;
+    if (child) return { file: child, created: false };
+    const title = this.nodeTitle(full.text) || (full.type === 'file' ? String(full.file || '').split('/').pop() : '子画布');
+    const safe = title.replace(/[\\/:*?"<>|#^[\]]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 40) || '子画布';
+    const dir = normalizePath(this.subDir() + '/' + srcFile.basename.replace(/[\\/:*?"<>|#^[\]]/g, ' ').trim());
+    await this.plugin.ensureFolder(dir);
+    let path = normalizePath(dir + '/' + safe + '.canvas');
+    for (let i = 2; this.app.vault.getAbstractFileByPath(path); i++) path = normalizePath(dir + '/' + safe + ' ' + i + '.canvas');
+    const head = '## ' + title + '\n\n[[' + srcFile.path + '|↖ 返回上一层：' + titleOf(srcFile) + ']]';
+    child = await this.app.vault.create(path, JSON.stringify({ nodes: [{ id: tdId(), type: 'text', text: head, x: 0, y: 0, width: 420, height: 120, color: '6' }], edges: [] }, null, '\t'));
+    const link = '\n\n[[' + child.path + '|▸ 进入子画布]]';
+    if (full.type === 'text') {
+      await this.editCanvas(srcFile, (d) => { const n = d.nodes.find((x) => x.id === full.id); if (n && !/\|▸ 进入子画布\]\]/.test(n.text || '')) { n.text = String(n.text || '') + link; n.height = (n.height || 60) + 34; } });
+    }
+    this.tree()[child.path] = { parent: srcFile.path, node: full.id };
+    this.plugin.saveSettingsSoon();
+    return { file: child, created: true };
+  };
+
+  /* 改一张画布的数据：开着就改画布里的（不丢视图），没开就改文件 */
+  T.liveOf = function (f) { const l = this.leafOf(f); return (l && l.view && l.view.canvas) || null; };
+  T.editCanvas = async function (f, fn) {
+    const c = this.liveOf(f);
+    if (c && c.getData && c.setData) {
+      const d = c.getData(); d.nodes = d.nodes || []; d.edges = d.edges || [];
+      fn(d);
+      c.setData(d);
+      if (c.requestSave) c.requestSave();
+      return;
+    }
+    await this.app.vault.process(f, (s) => {
+      let d; try { d = JSON.parse(s || '{}'); } catch (e) { d = {}; }
+      d.nodes = d.nodes || []; d.edges = d.edges || [];
+      fn(d);
+      return JSON.stringify(d, null, '\t');
+    });
+  };
+  T.dataOf = async function (f) {
+    const c = this.liveOf(f);
+    if (c && c.getData) { const d = c.getData(); return { nodes: d.nodes || [], edges: d.edges || [] }; }
+    try { const d = JSON.parse((await this.app.vault.read(f)) || '{}'); return { nodes: d.nodes || [], edges: d.edges || [] }; } catch (e) { return { nodes: [], edges: [] }; }
+  };
+  T.headOf = function (d) { return d.nodes.find((n) => /\|↖ 返回上一层/.test(n.text || '')) || null; };
+
+  /* 选中的节点 + 它们沿连线往下的所有节点；roots = 集合里没有上级的那几个 */
+  T.branch = function (d, ids, excludeId) {
+    const set = new Set(ids.filter((x) => x !== excludeId));
+    const q = [...set];
+    while (q.length) { const id = q.shift(); for (const e of d.edges) if (e.fromNode === id && !set.has(e.toNode) && e.toNode !== excludeId) { set.add(e.toNode); q.push(e.toNode); } }
+    const nodes = d.nodes.filter((n) => set.has(n.id));
+    const roots = nodes.filter((n) => !d.edges.some((e) => e.toNode === n.id && set.has(e.fromNode)));
+    return { set, nodes, roots };
+  };
+  T.parentNodeOf = function (d, id, set) {
+    const e = d.edges.find((x) => x.toNode === id && !(set && set.has(x.fromNode)));
+    return e ? d.nodes.find((n) => n.id === e.fromNode) || null : null;
+  };
+
+  /* 把一枝节点从 src 搬到 dst：新 id、保留内部连线、放到 anchor 右边并连线；子画布关系跟着走 */
+  T.moveBranch = async function (src, br, dst, anchorId) {
+    const srcD = await this.dataOf(src);
+    const nodes = srcD.nodes.filter((n) => br.set.has(n.id));
+    const edges = srcD.edges.filter((e) => br.set.has(e.fromNode) && br.set.has(e.toNode));
+    const idMap = new Map(nodes.map((n) => [n.id, tdId()]));
+    const dstD = await this.dataOf(dst);
+    const anchor = anchorId ? dstD.nodes.find((n) => n.id === anchorId) : null;
+    const minX = Math.min(...nodes.map((n) => n.x)), minY = Math.min(...nodes.map((n) => n.y));
+    const maxX = Math.max(...nodes.map((n) => n.x + (n.width || 200))), maxY = Math.max(...nodes.map((n) => n.y + (n.height || 60)));
+    const bw = maxX - minX, bh = maxY - minY;
+    let ox, oy;
+    if (anchor) { ox = anchor.x + (anchor.width || 200) + 110; oy = anchor.y; }
+    else { const xs = dstD.nodes.map((n) => n.x + (n.width || 200)); ox = (xs.length ? Math.max(...xs) : 0) + 110; oy = dstD.nodes.length ? Math.min(...dstD.nodes.map((n) => n.y)) : 0; }
+    // 往下找一块空地
+    const others = dstD.nodes.filter((n) => n.type !== 'group');
+    for (let i = 0; i < 300; i++) { const hit = others.find((n) => tdOverlap({ x: ox, y: oy, width: bw, height: bh }, n, 20)); if (!hit) break; oy = hit.y + hit.height + 30; }
+    const dx = ox - minX, dy = oy - minY;
+    const newNodes = nodes.map((n) => Object.assign({}, n, { id: idMap.get(n.id), x: Math.round(n.x + dx), y: Math.round(n.y + dy) }));
+    const newEdges = edges.map((e) => Object.assign({}, e, { id: tdId(), fromNode: idMap.get(e.fromNode), toNode: idMap.get(e.toNode) }));
+    if (anchor) for (const r of br.roots) newEdges.push({ id: tdId(), fromNode: anchor.id, fromSide: 'right', toNode: idMap.get(r.id), toSide: 'left' });
+    await this.editCanvas(dst, (d) => { d.nodes.push(...newNodes); d.edges.push(...newEdges); });
+    // 从原画布删掉（连到它们的线一起删）
+    await this.editCanvas(src, (d) => { d.nodes = d.nodes.filter((n) => !br.set.has(n.id)); d.edges = d.edges.filter((e) => !br.set.has(e.fromNode) && !br.set.has(e.toNode)); });
+    // 被搬走的节点自己有子画布：层级关系和子画布里的「返回上一层」链接都改到新位置
+    const t = this.tree();
+    for (const k of Object.keys(t)) {
+      if (t[k].parent !== src.path || !idMap.has(t[k].node)) continue;
+      t[k] = { parent: dst.path, node: idMap.get(t[k].node) };
+      const cf = this.app.vault.getAbstractFileByPath(k);
+      if (cf instanceof TFile) await this.editCanvas(cf, (d) => { for (const n of d.nodes) if (typeof n.text === 'string') n.text = n.text.replace(/\[\[[^\]|]+\|↖ 返回上一层[^\]]*\]\]/, '[[' + dst.path + '|↖ 返回上一层：' + titleOf(dst) + ']]'); });
+    }
+    this.plugin.saveSettingsSoon();
+    return newNodes.length;
+  };
+
+  /* 右键：放入母节点的子画布 */
+  T.moveIntoParentSub = async function (canvasFile, ids) {
+    const d = await this.dataOf(canvasFile);
+    const head = this.headOf(d);
+    const br = this.branch(d, ids);
+    if (!br.nodes.length) return;
+    // 按各自的母节点分组（一般只有一个）
+    const groups = new Map();
+    for (const r of br.roots) { const p = this.parentNodeOf(d, r.id, br.set); if (!p) continue; if (!groups.has(p.id)) groups.set(p.id, { p, roots: [] }); groups.get(p.id).roots.push(r); }
+    if (!groups.size) { new Notice('选中的节点没有母节点（没有连线连进来），没法放入'); return; }
+    let total = 0, last = null;
+    for (const { p, roots } of groups.values()) {
+      const sub = this.branch(d, roots.map((r) => r.id), head && head.id);
+      const { file } = await this.ensureChild(p, canvasFile);
+      const dd = await this.dataOf(file);
+      const anchor = this.headOf(dd) || dd.nodes[0];
+      total += await this.moveBranch(canvasFile, sub, file, anchor && anchor.id);
+      last = { file, title: this.nodeTitle(p.text) };
+    }
+    new Notice('已把 ' + total + ' 个节点放进「' + (last ? last.title : '') + '」的子画布' + (groups.size > 1 ? '（分到 ' + groups.size + ' 个母节点）' : ''));
+    this.refreshHead && this.refreshHead();
+  };
+  /* 右键（在子画布里）：放出到母画布，接在这张子画布对应的节点后面 */
+  T.moveOutToParent = async function (canvasFile, ids) {
+    const p = this.parentOf(canvasFile.path);
+    if (!p) { new Notice('这张画布没有上一层'); return; }
+    const d = await this.dataOf(canvasFile);
+    const head = this.headOf(d);
+    const br = this.branch(d, ids, head && head.id);
+    if (!br.nodes.length) { new Notice('子画布的标题节点不能放出'); return; }
+    const n = await this.moveBranch(canvasFile, br, p.file, p.node);
+    new Notice('已把 ' + n + ' 个节点放出到「' + titleOf(p.file) + '」');
+    this.refreshHead && this.refreshHead();
+  };
+
+  /* ---------- 进入子画布：电脑上左右分屏（左 = 母画布，右 = 子画布） ---------- */
+  T.splitOn = function () { return !IS_MOBILE && this.plugin.settings.tdSplit !== false; };
+  T.pairAlive = function () {
+    const p = this.pair;
+    const ok = (l) => l && l.view && l.view.getViewType && l.view.getViewType() === 'canvas' && l.view.containerEl && l.view.containerEl.isConnected;
+    if (p && ok(p.left) && ok(p.right)) return p;
+    this.pair = null;
+    return null;
+  };
+  T.curLeaf = function () { return (this.file && this.leafOf(this.file)) || null; };
+  T.enter = async function () {
+    if (!this.file) return;
+    const data = await this.readData();
+    const sel = this.selectedNode(data);
+    if (!sel) { new Notice('先在画布里点选一个节点，再进入它的子画布'); return; }
+    const full = data.nodes.find((n) => n.id === sel.id) || sel;
+    const from = this.file;
+    const { file: child, created } = await this.ensureChild(full, from);
+    if (created) new Notice('已建子画布：' + this.nodeTitle(full.text));
+    if (!this.splitOn()) return this.goTo(child);
+    const leaf = this.curLeaf();
+    let pair = this.pairAlive();
+    if (pair && leaf === pair.right) {
+      // 在右边再往下：左边换成现在这张，右边换成更下一层
+      await pair.left.openFile(from);
+      await pair.right.openFile(child);
+    } else if (pair && leaf === pair.left) {
+      await pair.right.openFile(child);
+    } else {
+      const base = leaf || this.app.workspace.getLeaf(false);
+      const right = this.app.workspace.createLeafBySplit(base, 'vertical', false);
+      await right.openFile(child);
+      pair = this.pair = { left: base, right };
+    }
+    this.app.workspace.setActiveLeaf(this.pair.right, { focus: true });
+    this.attach(child);
+  };
+  T.goUp = async function () {
+    const p = this.file && this.parentOf(this.file.path);
+    if (!p) return;
+    const pair = this.pairAlive();
+    const leaf = this.curLeaf();
+    if (pair && leaf === pair.right) {
+      // 退出子画布：关掉右边，恢复成一个画布
+      const left = pair.left;
+      this.pair = null;
+      if (!(left.view.file && left.view.file.path === p.file.path)) await left.openFile(p.file);
+      pair.right.detach();
+      this.app.workspace.setActiveLeaf(left, { focus: true });
+      this.attach(p.file);
+      setTimeout(() => { try { const c = left.view.canvas; const n = c && c.nodes && c.nodes.get(p.node); if (n) { c.deselectAll && c.deselectAll(); c.select && c.select(n); c.zoomToSelection && c.zoomToSelection(); } } catch (e) { /* ignore */ } }, 300);
+      return;
+    }
+    await this.goTo(p.file, p.node);
+  };
+  const oldGoTo = T.goTo;
+  T.goTo = async function (f, focusNode) {
+    const pair = this.pairAlive();
+    const leaf = this.curLeaf();
+    // 在右边点路径跳到别的层：先合回一个画布
+    if (pair && leaf === pair.right) {
+      this.pair = null;
+      await pair.left.openFile(f);
+      pair.right.detach();
+      this.app.workspace.setActiveLeaf(pair.left, { focus: true });
+      this.attach(f);
+      return;
+    }
+    return oldGoTo.call(this, f, focusNode);
+  };
+  // 悬浮框里加「分屏」开关
+  const oldBuild3 = T.build;
+  T.build = function () {
+    oldBuild3.call(this);
+    if (IS_MOBILE || !this.enterBtn) return;
+    const b = (this.splitBtn = h(this.enterBtn.parentElement, 'button', { cls: 'rw-td-chip rw-td-splitchip', text: '分屏', title: '进入子画布时左右分屏：左边母画布，右边子画布（中间的分隔线可以拖动）；退出子画布恢复成一个' }));
+    b.classList.toggle('is-on', this.splitOn());
+    b.addEventListener('click', () => { this.plugin.settings.tdSplit = !this.splitOn(); this.plugin.saveSettingsSoon(); b.classList.toggle('is-on', this.splitOn()); new Notice(this.splitOn() ? '进入子画布时会左右分屏' : '进入子画布时在当前标签里打开'); });
+  };
+
+  /* ---------- 右键菜单 ---------- */
+  const P = module.exports.prototype;
+  const oldOnload5 = P.onload;
+  P.onload = async function () {
+    await oldOnload5.call(this);
+    const td = this.thought;
+    const addMoveItems = (menu, nodes, canvas) => {
+      let f = canvas && canvas.view && canvas.view.file;
+      if (!f && canvas) { const l = this.app.workspace.getLeavesOfType('canvas').find((x) => x.view && x.view.canvas === canvas); f = l && l.view.file; }
+      if (!f || !td.isOurs(f)) return;
+      const ids = nodes.filter((n) => n && n.id && !n.from).map((n) => n.id);
+      if (!ids.length) return;
+      const d = canvas.getData ? canvas.getData() : { nodes: [], edges: [] };
+      d.nodes = d.nodes || []; d.edges = d.edges || [];
+      const head = td.headOf(d);
+      const br = td.branch(d, ids, head && head.id);
+      if (!br.nodes.length) return;
+      const extra = br.nodes.length - ids.filter((x) => br.set.has(x)).length;
+      const cnt = br.nodes.length + ' 个节点' + (extra > 0 ? '（含下级 ' + extra + ' 个）' : '');
+      const parents = [...new Set(br.roots.map((r) => { const p = td.parentNodeOf(d, r.id, br.set); return p ? p.id : null; }).filter(Boolean))];
+      menu.addSeparator();
+      if (parents.length) {
+        const p = d.nodes.find((n) => n.id === parents[0]);
+        const pt = td.nodeTitle(p && p.text).slice(0, 12) || '母节点';
+        menu.addItem((i) => i.setTitle('放入母节点「' + pt + '」的子画布 · ' + cnt).setIcon('folder-input').onClick(() => td.moveIntoParentSub(f, ids).catch((e) => new Notice('移动失败：' + (e.message || e)))));
+      }
+      const up = td.parentOf(f.path);
+      if (up) menu.addItem((i) => i.setTitle('放出到母画布「' + titleOf(up.file).slice(0, 12) + '」 · ' + cnt).setIcon('folder-output').onClick(() => td.moveOutToParent(f, ids).catch((e) => new Notice('移动失败：' + (e.message || e)))));
+    };
+    this.registerEvent(this.app.workspace.on('canvas:node-menu', (menu, node) => { try { addMoveItems(menu, [node], node && node.canvas); } catch (e) { console.warn('[科研工作台] 画布搬移菜单', e); } }));
+    this.registerEvent(this.app.workspace.on('canvas:selection-menu', (menu, canvas) => { try { addMoveItems(menu, [...((canvas && canvas.selection) || [])], canvas); } catch (e) { console.warn('[科研工作台] 画布搬移菜单', e); } }));
+  };
+}

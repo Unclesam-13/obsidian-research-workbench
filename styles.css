@@ -5570,3 +5570,5 @@ input.rw-lw-extra { width: 100%; }
 /* v0.32.2 画布任务节点 */
 .canvas-node .task-list-item.is-checked, .canvas-node li[data-task="x"] { color: var(--text-muted); text-decoration: line-through; }
 .canvas-node input.task-list-item-checkbox { cursor: pointer; }
+/* v0.33.0 分屏开关 */
+.rw-td-splitchip.is-on { border-color: var(--interactive-accent); color: var(--text-accent); }
